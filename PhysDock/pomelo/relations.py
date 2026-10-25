@@ -9,8 +9,8 @@
                         more: random unit vectors, ~1 / sqrt(code_dim)). The codes say nothing of the labels (the order or the number of a chain), only their dot
                         products are meaningful: they enter the attentions as columns of q and k (w_h c_i . c_j, a learned weight per head; code_columns)
 
-All of them are scalars (0e): Pomelo stays O(3)-equivariant. bond_graph, graph_features and relation_codes (no parameters, once per structure; torch.unique, QR)
-run eagerly under torch.compile (and avoid an Inductor lowering failure of torch 2.6 on a cat of transposed views).
+All of them are scalars (0e): Pomelo stays O(3)-equivariant. relation_codes (torch.unique, QR; no parameters, once per structure) runs eagerly under torch.compile;
+the graph functions are traced (a graph break inside the compiled embedder made it recompile at every step).
 """
 from typing import Tuple
 
@@ -24,7 +24,6 @@ EDGE_CHANNELS = [32, 33, 34, 35, 36, 38, 39, 40, 41]
 N_EDGE = len(EDGE_CHANNELS)
 
 
-@torch.compiler.disable
 def bond_graph(b, tm: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """-> A [Nt, Nt] (the bonds between real tokens, no self loops), E [N_EDGE, Nt, Nt] (A times every edge feature), in float32 (float64 kept)"""
     dt = torch.promote_types(tm.dtype, torch.float32)
@@ -35,17 +34,19 @@ def bond_graph(b, tm: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return a, e
 
 
-@torch.compiler.disable
 def graph_features(a: torch.Tensor, e: torch.Tensor, steps: int) -> torch.Tensor:
     """A [Nt, Nt], E [K, Nt, Nt] -> [Nt, steps + K + 1]: diag(P^k) for k = 1 .. steps (P = D^-1 A; RWSE), the bonds of every edge feature (counts; the sum of the bond
     orders), in the graph (1 if the token has a bond); 0 for a token without bonds"""
     deg = a.sum(1)
     p = a / deg.clamp(min=1)[:, None]
-    walk, rw = p, []
-    for _ in range(steps):
-        rw.append(torch.diagonal(walk))
+    out = a.new_zeros(a.shape[0], steps + e.shape[0] + 1)                      # filled in place (a cat of transposed views fails to lower in Inductor, torch 2.6)
+    walk = p
+    for i in range(steps):
+        out[:, i] = torch.diagonal(walk)
         walk = walk @ p
-    return torch.cat([torch.stack(rw, -1), e.sum(-1).T, (deg > 0).to(a.dtype)[:, None]], -1)
+    out[:, steps:steps + e.shape[0]] = e.sum(-1).transpose(0, 1)
+    out[:, -1] = (deg > 0).to(a.dtype)
+    return out
 
 
 def n_graph_features(steps: int) -> int:

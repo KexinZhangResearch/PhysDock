@@ -1,7 +1,7 @@
 """Typed feature sets and the layers that keep them O(3)-equivariant (rotations, translations, reflections), torch only.
 
 A feature set is a dict {kind: tensor} with the kinds of geometry.py ("0e", "0o", "1o", "1e"); the tensors are [..., C_kind] for the scalars and
-[..., C_kind, 3] for the vectors, so the same code holds a single representation [N, ...], a pair representation [N, N, ...] or an atom representation.
+[..., 3, C_kind] for the vectors (the channels last for every kind), so the same code holds a single representation [N, ...], a pair representation [N, N, ...] or an atom representation.
 `mult` (a dict {kind: C_kind}) is the number of channels of every kind. The rules that make a layer parity-equivariant, all enforced here:
 
 * a linear map mixes the channels of one kind only (0e with 0e, 0o with 0o, ...; the three components of a vector share the weights);
@@ -45,7 +45,7 @@ def mask_pairs(z: Feats, valid: torch.Tensor) -> Feats:
 
 
 def zeros(mult: Mult, shape, dtype=torch.float32, device=None) -> Feats:
-    return {k: torch.zeros(*shape, c, *((3,) if k in G.VECTOR_KINDS else ()), dtype=dtype, device=device) for k, c in mult.items() if c}
+    return {k: torch.zeros(*shape, *((3,) if k in G.VECTOR_KINDS else ()), c, dtype=dtype, device=device) for k, c in mult.items() if c}
 
 
 def randn(mult: Mult, shape, generator: torch.Generator = None, dtype=torch.float64) -> Feats:
@@ -83,11 +83,30 @@ class TypedLinear(nn.Module):
     def forward(self, x: Feats) -> Feats:
         out = {}
         for k, w in self.weight.items():
-            v = x[k]
-            out[k] = F.linear(v, w) if k in G.SCALAR_KINDS else torch.einsum("oi,...ic->...oc", w, v)
+            out[k] = F.linear(x[k], w)                           # the channels last for every kind: one matrix product (the vector components as rows)
         if self.bias is not None:
             out["0e"] = out["0e"] + self.bias
         return out
+
+
+def linear_many(x: Feats, layers) -> list:
+    """the outputs of several linear maps of the same input, [layer(x) for layer in layers], with one matrix product per kind: the weights of the layers that read a
+    kind concatenated (the input read once, one wider GEMM instead of several). layers: TypedLinear, or nn.Linear (a map of the "0e" channels). The biases are added
+    as the layers add them (after the product: the dtypes of the outputs are those of the separate layers)."""
+    outs = [{} for _ in layers]
+    weights = [l.weight if isinstance(l, TypedLinear) else {"0e": l.weight} for l in layers]
+    for k in G.KINDS:
+        ws = [(i, w[k]) for i, w in enumerate(weights) if k in w]
+        if not ws:
+            continue
+        y = F.linear(x[k], ws[0][1] if len(ws) == 1 else torch.cat([w for _, w in ws], 0))
+        parts = [y] if len(ws) == 1 else y.split([w.shape[0] for _, w in ws], -1)
+        for (i, _), part in zip(ws, parts):
+            outs[i][k] = part
+    for i, l in enumerate(layers):
+        if l.bias is not None and "0e" in outs[i]:
+            outs[i]["0e"] = outs[i]["0e"] + l.bias
+    return outs
 
 
 class TypedNorm(nn.Module):
@@ -119,9 +138,9 @@ class TypedNorm(nn.Module):
             elif k in G.SCALAR_KINDS:
                 y = u * torch.rsqrt(u.square().mean(-1, keepdim=True) + self.eps_odd)
             else:
-                y = u * torch.rsqrt(u.square().sum(-1).mean(-1, keepdim=True) + self.eps_odd)[..., None]
+                y = u * torch.rsqrt(u.square().sum(G.COMPONENT_DIM, keepdim=True).mean(-1, keepdim=True) + self.eps_odd)
             if self.weight is not None:
-                y = y * (self.weight[k] if k in G.SCALAR_KINDS else self.weight[k][:, None])
+                y = y * self.weight[k]
             out[k] = y.to(v.dtype)
         return out
 
@@ -217,14 +236,17 @@ class GeometricProduct(nn.Module):
     def forward(self, x: Feats, normed: bool = False) -> Feats:
         """normed: x is normalised already (by the AdaLN of a DiT block)"""
         x = x if normed else self.norm(x)
-        a, b = self.proj_a(x), self.proj_b(x)
-        c = self.proj_c(x)["1o"] if self.proj_c is not None else None
+        if self.proj_c is not None:
+            a, b, c = linear_many(x, [self.proj_a, self.proj_b, self.proj_c])
+            c = c["1o"]
+        else:
+            (a, b), c = linear_many(x, [self.proj_a, self.proj_b]), None
         cat: Dict[str, list] = {}
         for t in self.terms:
             value, kind = t[4](a, b, c)
             assert kind == t[0], (kind, t[0])
             cat.setdefault(kind, []).append(value)
-        return self.out(self.norm_out({k: torch.cat(v, dim=-1 if k in G.SCALAR_KINDS else -2) for k, v in cat.items()}))
+        return self.out(self.norm_out({k: torch.cat(v, dim=-1) for k, v in cat.items()}))
 
 
 class TypedPool(nn.Module):

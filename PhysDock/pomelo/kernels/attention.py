@@ -13,8 +13,9 @@ query is a constant the softmax drops: the same probabilities and gradients), an
 random orthonormal codes (exact up to code_dim chains; the kernel has no such limit). The head widths are not padded to a power of two: a width is split into two
 blocks of power-of-two sizes (76 = 64 + 16, the atoms of Pomelo mini; the extra columns of the torch path took the q / k width to 112, computed at 128).
 
-Gradients: q, k, v, w (per sample and head) and the code weights (per head); the positions and the ids get none (they are inputs of the network). Backward as
-FlashAttention-2: one kernel per key block (dk, dv and the gradients of the weights, accumulated in registers, one atomic add per program) and one per query block (dq).
+Gradients: q, k, v, w (per sample and head) and the code weights (per head); the positions and the ids get none (they are inputs of the network). Backward in one
+pass over the scores: one program per key block (dk, dv and the gradients of the weights accumulated in registers, one atomic add per program for the weights; dq by
+float32 atomic adds); FUSED_DQ = False: as FlashAttention-2, a second kernel per query block for dq.
 
 Padding: n_valid (an int32 device tensor, no host synchronisation): the leading positions that are real (PhysDock pads the crop at the end); the keys from n_valid on are
 masked, the query rows from n_valid on are not computed (output 0, no gradient: the model never reads them; the torch path lets them attend to themselves).
@@ -173,12 +174,13 @@ def _fwd(Q, K, V, POS, W, IDS, CW, NV, O, LSE, qk_scale, H, N, spb,
 
 # ------------------------------------------------------------------------------------------------------------------------------------------- backward
 @triton.jit
-def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DK, DV_, DW, DCW, qk_scale, scale, H, N, spb,
+def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DK, DV_, DW, DCW, DQ32, qk_scale, scale, H, N, spb,
               sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdob, sdoh, sdon, sdkb, sdkh, sdkn, sdvb, sdvh, sdvn,
               DQK: tl.constexpr, QA: tl.constexpr, QB: tl.constexpr, DV: tl.constexpr, VA: tl.constexpr, VB: tl.constexpr,
               DIST: tl.constexpr, CODES: tl.constexpr, GRAD_W: tl.constexpr, GRAD_CW: tl.constexpr, MODE: tl.constexpr,
-              BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    """one key block: loops over the query blocks; dk, dv and the weight gradients of the block (scores in the [key, query] orientation)"""
+              BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FUSED_DQ: tl.constexpr):
+    """one key block: loops over the query blocks; dk, dv and the weight gradients of the block (scores in the [key, query] orientation). FUSED_DQ: also dq,
+    accumulated with atomic adds into the float32 DQ32 [B, H, N, DQK] (one pass over the scores instead of two)"""
     pid_n, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // H, bh % H
     b64, h64 = b.to(tl.int64), h.to(tl.int64)
@@ -234,6 +236,15 @@ def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DK, DV_, DW, DCW, qk
         dk_a += _dot(dst.to(qt_a.dtype), tl.trans(qt_a), MODE)
         if QB > 0:
             dk_b += _dot(dst.to(qt_b.dtype), tl.trans(qt_b), MODE)
+        if FUSED_DQ:
+            dqp = DQ32 + (b64 * H + h64) * N * DQK
+            cols = tl.arange(0, QA)
+            dq_a = _dot(tl.trans(dst).to(k_a.dtype), k_a, MODE) * scale             # [BM, QA]
+            tl.atomic_add(dqp + offs_m[:, None] * DQK + cols[None, :], dq_a, mask=m_in[:, None] & (cols < DQK)[None, :], sem="relaxed")
+            if QB > 0:
+                cols_b = QA + tl.arange(0, QB)
+                dq_b = _dot(tl.trans(dst).to(k_b.dtype), k_b, MODE) * scale
+                tl.atomic_add(dqp + offs_m[:, None] * DQK + cols_b[None, :], dq_b, mask=m_in[:, None] & (cols_b < DQK)[None, :], sem="relaxed")
         if GRAD_W:
             gw += tl.sum(-dst * d2, 1)
         if GRAD_CW:
@@ -314,9 +325,20 @@ def _bwd_dq(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DQ, qk_scale, scale, H
 # ------------------------------------------------------------------------------------------------------------------------------------------- launch
 def _config(half: bool, n: int, width: int, kernel: str):
     """(BLOCK_M, BLOCK_N, num_warps, num_stages) of kernel "fwd", "dkdv" or "dq", fixed (see the module docstring)"""
-    if kernel == "fwd":
-        return (128, 32, 4, 2) if half else (64, 32, 4, 2)
-    return (64, 64, 4, 2) if half else (32, 32, 4, 2)
+    if half:                    # swept on an H20 (float16) at the atoms (48 x 4 x 2048, widths 76 / 79) and the tokens (48 x 16 x 256, 54 / 57)
+        if kernel == "fused":
+            return (64, 64, 4, 2) if n > 1024 else (32, 128, 4, 2)
+        return {"fwd": (128, 32, 4, 2), "dkdv": (32, 128, 8, 2), "dq": (128, 32, 4, 2)}[kernel]
+    return {"fwd": (64, 32, 4, 2), "dkdv": (32, 64, 4, 2), "dq": (64, 32, 4, 2), "fused": (32, 64, 4, 3)}[kernel]
+
+
+def _fused(half: bool, n: int) -> bool:
+    """the backward in one pass over the scores (dq by float32 atomic adds) instead of two, where it is faster (forward + backward, H20, Pomelo mini): float16 atoms
+    24.5 -> 21.9 ms, tokens 3.9 -> 2.6 ms, float32 (3xTF32) tokens 7.1 -> 5.4 ms; the float32 atoms are slower fused (93 -> 106 ms: the 3xTF32 dq of every tile)"""
+    return FUSED_DQ and (half or n <= 1024)
+
+
+FUSED_DQ = True
 
 
 def _mode(dtype: torch.dtype) -> int:
@@ -378,12 +400,16 @@ def _attention_bwd(do: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.
     flags = dict(DQK=dqk, QA=qa, QB=qb, DV=dv, VA=va, VB=vb, DIST=pos is not None, CODES=ids is not None, MODE=mode)
     sp = pos.stride(0) if pos is not None else 0
     half = mode >= MODES["bf16"]
-    bm, bn, warps, stages = _config(half, N, qa + qb, "dkdv")
+    fused = _fused(mode >= MODES["bf16"], N)
+    dq32 = torch.zeros(B, H, N, dqk, device=q.device, dtype=torch.float32) if fused else z
+    bm, bn, warps, stages = _config(half, N, qa + qb, "fused" if fused else "dkdv")
     flags.update(BLOCK_M=bm, BLOCK_N=bn)
     _bwd_dkdv[(triton.cdiv(N, bn), B * H)](
-        q, k, v, *common, do, lse, delta, dk, dvv, gw, gcw, scale * LOG2E, scale, H, N, sp,
+        q, k, v, *common, do, lse, delta, dk, dvv, gw, gcw, dq32, scale * LOG2E, scale, H, N, sp,
         *q.stride()[:3], *k.stride()[:3], *v.stride()[:3], *do.stride()[:3], *dk.stride()[:3], *dvv.stride()[:3],
-        GRAD_W=grad_w and pos is not None, GRAD_CW=grad_cw and ids is not None, num_warps=warps, num_stages=stages, **flags)
+        GRAD_W=grad_w and pos is not None, GRAD_CW=grad_cw and ids is not None, FUSED_DQ=fused, num_warps=warps, num_stages=stages, **flags)
+    if fused:
+        return dq32.to(q.dtype), dk, dvv, gw, gcw
     bm, bn, warps, stages = _config(half, N, qa + qb, "dq")
     flags.update(BLOCK_M=bm, BLOCK_N=bn)
     _bwd_dq[(triton.cdiv(N, bm), B * H)](

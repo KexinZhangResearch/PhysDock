@@ -31,5 +31,5 @@ def kabsch(x: torch.Tensor, y: torch.Tensor, group: torch.Tensor, mask: torch.Te
 
 
 def rotate(r: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """r [B, N, 3, 3] (the rotation of the group of every row), v [N, C, 3] or [N, 3] -> [B, N, C, 3] / [B, N, 3]"""
-    return torch.einsum("bnij,ncj->bnci", r, v) if v.dim() == 3 else torch.einsum("bnij,nj->bni", r, v)
+    """r [B, N, 3, 3] (the rotation of the group of every row), v [N, 3, C] or [N, 3] -> [B, N, 3, C] / [B, N, 3]"""
+    return torch.einsum("bnij,njc->bnic", r, v) if v.dim() == 3 else torch.einsum("bnij,nj->bni", r, v)

@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from PhysDock.pomelo.primitives import geometry as G
-from PhysDock.pomelo.primitives.irreps import Feats, Mult, TypedLinear, TypedNorm
+from PhysDock.pomelo.primitives.irreps import Feats, Mult, TypedLinear, TypedNorm, linear_many
 
 
 class TypedTransition(nn.Module):
@@ -22,8 +22,8 @@ class TypedTransition(nn.Module):
     def forward(self, x: Feats, normed: bool = False) -> Feats:
         """normed: x is normalised already (by the AdaLN of a DiT block)"""
         x = x if normed else self.norm(x)
-        u = self.w1(x)
-        b = self.w3(x["0e"]).split(list(self.hidden.values()), dim=-1)
+        u, b = linear_many(x, [self.w1, self.w3])                                      # w3 reads the 0e channels: in the matrix product of w1's
+        b = b["0e"].split(list(self.hidden.values()), dim=-1)
         h = {}
         for (k, _), bk in zip(self.hidden.items(), b):
             h[k] = F.silu(u[k]) * bk if k == "0e" else G.scale(u[k], k, F.silu(bk), "0e")[0]

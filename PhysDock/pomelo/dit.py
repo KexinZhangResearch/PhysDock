@@ -137,7 +137,7 @@ class PomeloDiT(nn.Module):
 
     def noisy_features(self, pos: torch.Tensor, c: Dict[str, object]) -> Feats:
         """the atom inputs from the noisy sample and the reference conformer: pos [B, Na, 3] (centred on the real atoms, padding 0) -> {0e [B, Na, 2], 0o [B, Na, 1],
-        1o [B, Na, 6, 3], 1e [B, Na, 3, 3]}. The reference vectors (r - conformer centre, r - mean of the bonded neighbours) rotated into the frame of the sample by the
+        1o [B, Na, 3, 6], 1e [B, Na, 3, 3]}. The reference vectors (r - conformer centre, r - mean of the bonded neighbours) rotated into the frame of the sample by the
         proper Kabsch rotation of their conformer"""
         am = c["atom_mask"][None, :, None]
         conf, nt = c["atom_to_conformer"], c["token_mask"].shape[0]                                 # at most as many conformers as tokens
@@ -152,12 +152,12 @@ class PomeloDiT(nn.Module):
         v_x = signed_volume(pos, c["idx"], c["has3"])                                               # [B, Na] 0o
         f = {"0e": torch.stack([c["v_ref"][None] * v_x, u_tok.norm(dim=-1)], -1),
              "0o": v_x[..., None],
-             "1o": torch.stack([u_conf, u_tok, u_nbr, G.squash(pos, self.cfg.centroid_length), ref_c, ref_n], -2),
-             "1e": torch.stack([torch.linalg.cross(u_nbr, u_conf, dim=-1), torch.linalg.cross(u_nbr, u_tok, dim=-1), torch.linalg.cross(ref_n, ref_c, dim=-1)], -2)}
+             "1o": torch.stack([u_conf, u_tok, u_nbr, G.squash(pos, self.cfg.centroid_length), ref_c, ref_n], -1),
+             "1e": torch.stack([torch.linalg.cross(u_nbr, u_conf, dim=-1), torch.linalg.cross(u_nbr, u_tok, dim=-1), torch.linalg.cross(ref_n, ref_c, dim=-1)], -1)}
         return {k: v * (am if k in G.SCALAR_KINDS else am[..., None]) for k, v in f.items()}
 
     def template_features(self, centre_t: torch.Tensor, c: Dict[str, object]) -> Feats:
-        """the token inputs from the template: centre_t [B, Nt, 3] (the token centres of the sample) -> {1o [B, Nt, 3, 3], 1e [B, Nt, 1, 3]}: the template positions rotated
+        """the token inputs from the template: centre_t [B, Nt, 3] (the token centres of the sample) -> {1o [B, Nt, 3, 3], 1e [B, Nt, 3, 1]} (components, channels): the template positions rotated
         into the frame of the sample by the proper Kabsch rotation of their chain (every chain a frame of its own: the chains relative to each other are not in it), centred
         on their chain; the directions to the next and previous residue; their cross product (the normal of the local template frame). 0 where there is no template"""
         on, tp, chain = c["templ_on"], c["templ_pos"], c["templ_chain"]
@@ -168,7 +168,7 @@ class PomeloDiT(nn.Module):
         nxt, prv = step(c["templ_next"]), step(c["templ_prev"])
         vc, vn, vp = G.squash(rotate(rt, t_c), self.cfg.centroid_length), G.squash(rotate(rt, nxt), 1.0), G.squash(rotate(rt, prv), 1.0)
         m = on.to(tp.dtype)[None, :, None, None]
-        return {"1o": torch.stack([vc, vn, vp], -2) * m, "1e": torch.linalg.cross(vn, vp, dim=-1)[:, :, None] * m}
+        return {"1o": torch.stack([vc, vn, vp], -1) * m, "1e": torch.linalg.cross(vn, vp, dim=-1)[..., None] * m}
 
     def forward(self, batch, x_in: torch.Tensor, t_in: torch.Tensor, c: Dict[str, object]) -> torch.Tensor:
         """x_in [B, Na, 3]: the preconditioned noisy coordinates (normalised, times c_in), t_in [B]: the noise conditioning -> the raw output F [B, Na, 3] (a polar vector per
@@ -193,5 +193,5 @@ class PomeloDiT(nn.Module):
         a = add(a, {k: v[:, c["atom_to_token"]] for k, v in self.unpool(s).items()})
         for blk in self.atom_dec:
             a = blk(a, pos, t, c["atom_geo"])
-        out = self.head_atom(self.head_product(a))["1o"][..., 0, :] + self.head_token({"1o": s["1o"]})["1o"][..., 0, :][:, c["atom_to_token"]]
+        out = self.head_atom(self.head_product(a))["1o"][..., 0] + self.head_token({"1o": s["1o"]})["1o"][..., 0][:, c["atom_to_token"]]
         return (out * am[None, :, None])[:, :na]

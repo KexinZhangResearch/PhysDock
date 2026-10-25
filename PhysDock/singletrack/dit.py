@@ -30,8 +30,9 @@ TOKEN_IN = {"1o": 3, "1e": 1}                          # the template features o
 
 
 def flatten(f: Dict[str, torch.Tensor]) -> torch.Tensor:
-    """{kind: [..., C] or [..., C, 3]} -> [..., sum of the numbers] (the vector components as they are: not equivariant)"""
-    return torch.cat([v.flatten(-2) if v.dim() > 1 and k in ("1o", "1e") else v for k, v in f.items()], -1)
+    """{kind: [..., C] or [..., 3, C]} -> [..., sum of the numbers], the vectors channel by channel (c0x c0y c0z c1x ...: the order of the trained parameters; the
+    vector components as they are: not equivariant)"""
+    return torch.cat([v.transpose(-1, -2).flatten(-2) if v.dim() > 1 and k in ("1o", "1e") else v for k, v in f.items()], -1)
 
 
 class Attention(nn.Module):

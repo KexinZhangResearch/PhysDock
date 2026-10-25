@@ -5,8 +5,11 @@ Under an orthogonal matrix Q (a rotation, det Q = +1, or a reflection / improper
     kind   name           transforms as            shape
     "0e"   scalar         x                        [..., C]
     "0o"   pseudoscalar   det(Q) * x               [..., C]
-    "1o"   (polar) vector Q x                      [..., C, 3]
-    "1e"   axial vector   det(Q) * Q x             [..., C, 3]
+    "1o"   (polar) vector Q x                      [..., 3, C]
+    "1e"   axial vector   det(Q) * Q x             [..., 3, C]
+
+The channels are the last dimension of every kind; the three components of a vector are the dimension before them (component-major: a linear map of the channels
+is one matrix product on the last dimension, the same for every kind; COMPONENT_DIM).
 
 (the names are those of e3nn: the digit is the order of the representation, 0 or 1, and "e" / "o" its parity, even or odd under the inversion x -> -x).
 Positions, displacements and forces are "1o"; the cross product of two "1o" is a "1e"; the triple product of three "1o" is a "0o"; distances and dot
@@ -23,19 +26,20 @@ import torch
 KINDS = ("0e", "0o", "1o", "1e")
 SCALAR_KINDS = ("0e", "0o")
 VECTOR_KINDS = ("1o", "1e")
+COMPONENT_DIM = -2                  # the x, y, z of a vector feature [..., 3, C]
 
 
 def transform(x: torch.Tensor, kind: str, q: torch.Tensor) -> torch.Tensor:
-    """x transformed by the orthogonal matrix q [3, 3] (x of kind `kind`, channels in dim -1 for scalars, (-2, -1) for vectors)"""
+    """x transformed by the orthogonal matrix q [3, 3] (x of kind `kind`: [..., C] for scalars, [..., 3, C] for vectors)"""
     det = torch.det(q).round()
     if kind == "0e":
         return x
     if kind == "0o":
         return det * x
     if kind == "1o":
-        return x @ q.T
+        return q.to(x.dtype) @ x
     if kind == "1e":
-        return det * (x @ q.T)
+        return det * (q.to(x.dtype) @ x)
     raise ValueError(f"unknown kind {kind!r}, expected one of {KINDS}")
 
 
@@ -46,17 +50,17 @@ def _sign(kind_a: str, kind_b: str) -> str:
 
 # ---------------------------------------------------------------------------------------------------------- products
 def dot(u: torch.Tensor, ku: str, w: torch.Tensor, kw: str):
-    """channelwise dot product of two vectors [..., C, 3] -> [..., C]; the result is a scalar if the two are of the same kind (1o.1o, 1e.1e), a pseudoscalar otherwise (1o.1e)"""
+    """channelwise dot product of two vectors [..., 3, C] -> [..., C]; the result is a scalar if the two are of the same kind (1o.1o, 1e.1e), a pseudoscalar otherwise (1o.1e)"""
     _require(ku in VECTOR_KINDS and kw in VECTOR_KINDS, "dot", ku, kw)
-    return (u * w).sum(-1), ("0e" if ku == kw else "0o")
+    return (u * w).sum(COMPONENT_DIM), ("0e" if ku == kw else "0o")
 
 
 def cross(u: torch.Tensor, ku: str, w: torch.Tensor, kw: str):
-    """channelwise cross product [..., C, 3] x [..., C, 3] -> [..., C, 3]. Under Q, Qu x Qw = det(Q) Q (u x w), which gives the kind of the result:
+    """channelwise cross product [..., 3, C] x [..., 3, C] -> [..., 3, C]. Under Q, Qu x Qw = det(Q) Q (u x w), which gives the kind of the result:
     1o x 1o and 1e x 1e are axial vectors (1e), 1o x 1e is a polar vector (1o)"""
     _require(ku in VECTOR_KINDS and kw in VECTOR_KINDS, "cross", ku, kw)
     out = "1e" if ku == kw else "1o"
-    return torch.linalg.cross(u, w, dim=-1), out
+    return torch.linalg.cross(u, w, dim=COMPONENT_DIM), out
 
 
 def triple(u: torch.Tensor, ku: str, v: torch.Tensor, kv: str, w: torch.Tensor, kw: str):
@@ -66,15 +70,16 @@ def triple(u: torch.Tensor, ku: str, v: torch.Tensor, kv: str, w: torch.Tensor, 
 
 
 def squash(v: torch.Tensor, length: float) -> torch.Tensor:
-    """v [..., 3] -> v * l / sqrt(l^2 + |v|^2): the same direction, |v| for a short vector, at most l for a long one (a function of the length times the vector: the kind is kept)"""
+    """v [..., 3] (one vector, its components last: positions, displacements) -> v * l / sqrt(l^2 + |v|^2): the same direction, |v| for a short vector, at most l for a
+    long one (a function of the length times the vector: the kind is kept)"""
     return v * (length / torch.sqrt(length ** 2 + v.square().sum(-1, keepdim=True)))
 
 
 def scale(x: torch.Tensor, kx: str, g: torch.Tensor, kg: str):
-    """a feature times a scalar-like feature of the same channels: g [..., C] (kind "0e" or "0o"), x [..., C] or [..., C, 3]; the kinds multiply
+    """a feature times a scalar-like feature of the same channels: g [..., C] (kind "0e" or "0o"), x [..., C] or [..., 3, C]; the kinds multiply
     (0o * 1o = 1e, 0o * 1e = 1o, 0o * 0o = 0e, ...). With g a gate computed from "0e" features only (a sigmoid, an MLP) the kind of x is unchanged"""
     _require(kg in SCALAR_KINDS, "scale", kx, kg)
-    g = g[..., None] if x.dim() == g.dim() + 1 else g
+    g = g.unsqueeze(COMPONENT_DIM) if x.dim() == g.dim() + 1 else g
     if kx in SCALAR_KINDS:
         return x * g, _sign(kx, kg)
     flip = (kg == "0o")
@@ -82,9 +87,9 @@ def scale(x: torch.Tensor, kx: str, g: torch.Tensor, kg: str):
 
 
 def norm(u: torch.Tensor, ku: str, eps: float = 1e-12):
-    """length of a vector [..., C, 3] -> [..., C] (a "0e" scalar for either vector kind; the eps keeps the gradient finite at 0)"""
+    """length of a vector [..., 3, C] -> [..., C] (a "0e" scalar for either vector kind; the eps keeps the gradient finite at 0)"""
     _require(ku in VECTOR_KINDS, "norm", ku, ku)
-    return (u.square().sum(-1) + eps).sqrt(), "0e"
+    return (u.square().sum(COMPONENT_DIM) + eps).sqrt(), "0e"
 
 
 def _require(cond: bool, op: str, ka: str, kb: str) -> None:
@@ -103,7 +108,7 @@ def random_orthogonal(det: int, generator: torch.Generator = None, dtype=torch.f
 
 
 def random_feature(kind: str, shape: Sequence[int], channels: int, generator: torch.Generator = None, dtype=torch.float64) -> torch.Tensor:
-    size = (*shape, channels) if kind in SCALAR_KINDS else (*shape, channels, 3)
+    size = (*shape, channels) if kind in SCALAR_KINDS else (*shape, 3, channels)
     return torch.randn(*size, generator=generator, dtype=dtype)
 
 

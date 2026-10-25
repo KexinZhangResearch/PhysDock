@@ -20,7 +20,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from PhysDock.pomelo.primitives import geometry as G
 from PhysDock.pomelo.relations import code_columns
-from PhysDock.pomelo.primitives.irreps import Feats, Mult, TypedLinear
+from PhysDock.pomelo.primitives.irreps import Feats, Mult, TypedLinear, linear_many
 
 KINDS = G.KINDS
 BACKENDS = {"efficient": [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH],          # the memory-efficient kernel (fp32 on the CUDA cores)
@@ -29,26 +29,27 @@ BACKENDS = {"efficient": [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH],     
 
 
 def split_heads(x: torch.Tensor, kind: str, heads: int) -> torch.Tensor:
-    """[..., C] -> [..., H, C/H], [..., C, 3] -> [..., H, C/H, 3]"""
-    return x.reshape(*x.shape[:-1], heads, -1) if kind in G.SCALAR_KINDS else x.reshape(*x.shape[:-2], heads, -1, 3)
+    """[..., C] -> [..., H, C/H], [..., 3, C] -> [..., H, 3, C/H] (a view)"""
+    return x.unflatten(-1, (heads, -1)) if kind in G.SCALAR_KINDS else x.unflatten(-1, (heads, -1)).transpose(-3, -2)
 
 
 def merge_heads(x: torch.Tensor, kind: str) -> torch.Tensor:
-    return x.reshape(*x.shape[:-2], -1) if kind in G.SCALAR_KINDS else x.reshape(*x.shape[:-3], -1, 3)
+    """the inverse of split_heads: [..., H, d] -> [..., C], [..., H, 3, d] -> [..., 3, C]"""
+    return x.flatten(-2) if kind in G.SCALAR_KINDS else x.transpose(-3, -2).flatten(-2)
 
 
 def head_norm(h: Dict[str, torch.Tensor], weight: nn.ParameterDict, eps: float = 1e-5) -> Dict[str, torch.Tensor]:
     """the query / key norm (PhysDock's RMSNorm of q and k per head): in every head the scalars (0e, 0o) divided by their RMS, the vectors (1o, 1e) by the RMS of their
-    components, apart, then a learned scale per channel (the three components of a vector share it). h {kind: [..., H, d(, 3)]}"""
+    components, apart, then a learned scale per channel (the three components of a vector share it). h {kind: [..., H, d] or [..., H, 3, d]}"""
     out = {}
     for kinds in (G.SCALAR_KINDS, G.VECTOR_KINDS):
         part = {k: h[k] for k in kinds if k in h}
         if not part:
             continue
         ss = sum(v.square().sum(-1) if k in G.SCALAR_KINDS else v.square().sum((-1, -2)) for k, v in part.items())
-        n = sum(v.shape[-1] if k in G.SCALAR_KINDS else 3 * v.shape[-2] for k, v in part.items())
+        n = sum(v.shape[-1] if k in G.SCALAR_KINDS else 3 * v.shape[-1] for k, v in part.items())
         r = torch.rsqrt(ss / n + eps)                                                               # [..., H]
-        out.update({k: v * (r[..., None] if k in G.SCALAR_KINDS else r[..., None, None]) * (weight[k] if k in G.SCALAR_KINDS else weight[k][:, None]) for k, v in part.items()})
+        out.update({k: v * (r[..., None] if k in G.SCALAR_KINDS else r[..., None, None]) * weight[k] for k, v in part.items()})
     return out
 
 
@@ -106,10 +107,12 @@ class _TypedAttention(nn.Module):
         self.code_weight = nn.Parameter(torch.zeros(heads, 2)) if chain_codes else None
 
     def heads_qkv(self, x: Feats, angles: torch.Tensor):
-        """-> q, k [B, H, N, D], v [B, H, N, Dv]: the kinds flattened (0e first), after the q / k norms and the RoPE"""
+        """-> q, k [B, H, N, D], v [B, H, N, Dv]: the kinds flattened (0e first), after the q / k norms and the RoPE; the output gates (sigmoid) are computed in the same
+        matrix product of the 0e channels (self.gates)"""
         H = self.heads
-        qkv = self.qkv(x)
-        part = lambda i: {kind: split_heads(t.chunk(3, -1 if kind in G.SCALAR_KINDS else -2)[i], kind, H) for kind, t in qkv.items()}
+        qkv, g = linear_many(x, [self.qkv, self.gate])
+        self._gates = torch.sigmoid(g["0e"])
+        part = lambda i: {kind: split_heads(t.chunk(3, -1)[i], kind, H) for kind, t in qkv.items()}
         q, k, v = head_norm(part(0), self.q_norm), head_norm(part(1), self.k_norm), part(2)
         q["0e"], k["0e"] = apply_rope(q["0e"], angles), apply_rope(k["0e"], angles)
         flat = lambda h: torch.cat([h[kd] if kd in G.SCALAR_KINDS else h[kd].flatten(-2) for kd in KINDS], -1).transpose(1, 2)
@@ -141,11 +144,12 @@ class _TypedAttention(nn.Module):
         for kind in KINDS:
             d = self.mult[kind] // H
             width = d if kind in G.SCALAR_KINDS else 3 * d
-            parts[kind] = merge_heads(o[..., i:i + width] if kind in G.SCALAR_KINDS else o[..., i:i + width].unflatten(-1, (d, 3)), kind)
+            parts[kind] = merge_heads(o[..., i:i + width] if kind in G.SCALAR_KINDS else o[..., i:i + width].unflatten(-1, (3, d)), kind)
             i += width
         direction = o[..., -3:] - pos[:, :, None]                                                       # [B, N, H, 3]: sum_j alpha_ij (x_j - x_i), polar
-        parts["1o"] = torch.cat([parts["1o"], G.squash(direction, self.direction_length)], -2)
-        gates = torch.sigmoid(self.gate(x["0e"])).split(list(self.mult_cat.values()), dim=-1)
+        parts["1o"] = torch.cat([parts["1o"], G.squash(direction, self.direction_length).transpose(-1, -2)], -1)      # + one 1o channel per head
+        gates = self._gates.split(list(self.mult_cat.values()), dim=-1)
+        self._gates = None
         return self.out({kind: G.scale(parts[kind], kind, g, "0e")[0] for kind, g in zip(self.mult_cat, gates)})
 
 
@@ -160,6 +164,9 @@ class GlobalAttention(_TypedAttention):
             q, k, v = self.heads_qkv(x, geo["angles"])
             b, n = pos.shape[:2]
             v = torch.cat([v, pos[:, None].expand(b, self.heads, n, 3).to(v.dtype)], -1)
+            if torch.is_autocast_enabled(q.device.type):                       # as F.scaled_dot_product_attention under autocast: the matmuls in the autocast dtype
+                dt = torch.get_autocast_dtype(q.device.type)                   # (the head norms promote q, k to float32)
+                q, k, v = q.to(dt), k.to(dt), v.to(dt)
             codes = self.code_weight is not None
             o = pomelo_attention(q, k, v, geo["n_valid"], self.scale, pos, w, geo["ids"] if codes else None, self.code_weight if codes else None)
             return self.finish(x, o.transpose(1, 2), pos)
