@@ -178,9 +178,10 @@ def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DK, DV_, DW, DCW, DQ
               sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdob, sdoh, sdon, sdkb, sdkh, sdkn, sdvb, sdvh, sdvn,
               DQK: tl.constexpr, QA: tl.constexpr, QB: tl.constexpr, DV: tl.constexpr, VA: tl.constexpr, VB: tl.constexpr,
               DIST: tl.constexpr, CODES: tl.constexpr, GRAD_W: tl.constexpr, GRAD_CW: tl.constexpr, MODE: tl.constexpr,
-              BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FUSED_DQ: tl.constexpr):
+              BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FUSED_DQ: tl.constexpr, DO_DV: tl.constexpr = True, DO_DK: tl.constexpr = True):
     """one key block: loops over the query blocks; dk, dv and the weight gradients of the block (scores in the [key, query] orientation). FUSED_DQ: also dq,
-    accumulated with atomic adds into the float32 DQ32 [B, H, N, DQK] (one pass over the scores instead of two)"""
+    accumulated with atomic adds into the float32 DQ32 [B, H, N, DQK] (one pass over the scores instead of two). DO_DV / DO_DK: only dv (P^T dO: no dP), or only
+    dk, dq and the weight gradients (SPLIT_DV: two launches with fewer accumulators live each)"""
     pid_n, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // H, bh % H
     b64, h64 = b.to(tl.int64), h.to(tl.int64)
@@ -189,11 +190,12 @@ def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DK, DV_, DW, DCW, DQ
     n_in = offs_n < nv
     qb, kb, vb, dob = Q + b64 * sqb + h64 * sqh, K + b64 * skb + h64 * skh, V + b64 * svb + h64 * svh, DO + b64 * sdob + h64 * sdoh
     k_a = _load_rows(kb, offs_n, skn, n_in, DQK, 0, QA)
-    v_a = _load_rows(vb, offs_n, svn, n_in, DV, 0, VA)
     if QB > 0:
         k_b = _load_rows(kb, offs_n, skn, n_in, DQK, QA, QB)
-    if VB > 0:
-        v_b = _load_rows(vb, offs_n, svn, n_in, DV, VA, VB)
+    if DO_DK:
+        v_a = _load_rows(vb, offs_n, svn, n_in, DV, 0, VA)
+        if VB > 0:
+            v_b = _load_rows(vb, offs_n, svn, n_in, DV, VA, VB)
     w = 0.0
     cwa = 0.0
     cwe = 0.0
@@ -202,12 +204,14 @@ def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DK, DV_, DW, DCW, DQ
     if CODES:
         cwa = tl.load(CW + 2 * h64) * 1.4426950408889634
         cwe = tl.load(CW + 2 * h64 + 1) * 1.4426950408889634
-    dk_a = tl.zeros([BLOCK_N, QA], tl.float32)
-    dv_a = tl.zeros([BLOCK_N, VA], tl.float32)
-    if QB > 0:
-        dk_b = tl.zeros([BLOCK_N, QB], tl.float32)
-    if VB > 0:
-        dv_b = tl.zeros([BLOCK_N, VB], tl.float32)
+    if DO_DK:
+        dk_a = tl.zeros([BLOCK_N, QA], tl.float32)
+        if QB > 0:
+            dk_b = tl.zeros([BLOCK_N, QB], tl.float32)
+    if DO_DV:
+        dv_a = tl.zeros([BLOCK_N, VA], tl.float32)
+        if VB > 0:
+            dv_b = tl.zeros([BLOCK_N, VB], tl.float32)
     gw = tl.zeros([BLOCK_N], tl.float32)
     ga = tl.zeros([BLOCK_N], tl.float32)
     ge = tl.zeros([BLOCK_N], tl.float32)
@@ -226,17 +230,21 @@ def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DK, DV_, DW, DCW, DQ
         # p <= 1 exactly (the forward and this kernel may round the scores differently)
         pt = tl.where(n_in[:, None] & m_in[None, :], tl.math.exp2(tl.minimum(st - lse[None, :], 0.0)), 0.0)
         do_a = _load_rows(dob, offs_m, sdon, m_in, DV, 0, VA)                      # [BM, VA]
-        dv_a += _dot(pt.to(do_a.dtype), do_a, MODE)
-        dpt = _dot(v_a, tl.trans(do_a), MODE)                                      # [BN, BM]
         if VB > 0:
             do_b = _load_rows(dob, offs_m, sdon, m_in, DV, VA, VB)
-            dv_b += _dot(pt.to(do_b.dtype), do_b, MODE)
-            dpt += _dot(v_b, tl.trans(do_b), MODE)
-        dst = pt * (dpt - delta[None, :])                                          # d loss / d s (natural units)
-        dk_a += _dot(dst.to(qt_a.dtype), tl.trans(qt_a), MODE)
-        if QB > 0:
-            dk_b += _dot(dst.to(qt_b.dtype), tl.trans(qt_b), MODE)
-        if FUSED_DQ:
+        if DO_DV:
+            dv_a += _dot(pt.to(do_a.dtype), do_a, MODE)
+            if VB > 0:
+                dv_b += _dot(pt.to(do_b.dtype), do_b, MODE)
+        if DO_DK:
+            dpt = _dot(v_a, tl.trans(do_a), MODE)                                  # [BN, BM]
+            if VB > 0:
+                dpt += _dot(v_b, tl.trans(do_b), MODE)
+            dst = pt * (dpt - delta[None, :])                                      # d loss / d s (natural units)
+            dk_a += _dot(dst.to(qt_a.dtype), tl.trans(qt_a), MODE)
+            if QB > 0:
+                dk_b += _dot(dst.to(qt_b.dtype), tl.trans(qt_b), MODE)
+        if FUSED_DQ and DO_DK:
             dqp = DQ32 + (b64 * H + h64) * N * DQK
             cols = tl.arange(0, QA)
             dq_a = _dot(tl.trans(dst).to(k_a.dtype), k_a, MODE) * scale             # [BM, QA]
@@ -245,22 +253,24 @@ def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DK, DV_, DW, DCW, DQ
                 cols_b = QA + tl.arange(0, QB)
                 dq_b = _dot(tl.trans(dst).to(k_b.dtype), k_b, MODE) * scale
                 tl.atomic_add(dqp + offs_m[:, None] * DQK + cols_b[None, :], dq_b, mask=m_in[:, None] & (cols_b < DQK)[None, :], sem="relaxed")
-        if GRAD_W:
+        if GRAD_W and DO_DK:
             gw += tl.sum(-dst * d2, 1)
-        if GRAD_CW:
+        if GRAD_CW and DO_DK:
             ga += tl.sum(dst * sa, 1)
             ge += tl.sum(dst * se, 1)
     n_all = offs_n < N
     dkb, dvb = DK + b64 * sdkb + h64 * sdkh, DV_ + b64 * sdvb + h64 * sdvh
-    _store_rows(dkb, offs_n, sdkn, n_all, (dk_a * scale).to(DK.dtype.element_ty), DQK, 0, QA)
-    _store_rows(dvb, offs_n, sdvn, n_all, dv_a.to(DV_.dtype.element_ty), DV, 0, VA)
-    if QB > 0:
-        _store_rows(dkb, offs_n, sdkn, n_all, (dk_b * scale).to(DK.dtype.element_ty), DQK, QA, QB)
-    if VB > 0:
-        _store_rows(dvb, offs_n, sdvn, n_all, dv_b.to(DV_.dtype.element_ty), DV, VA, VB)
-    if GRAD_W:
+    if DO_DK:
+        _store_rows(dkb, offs_n, sdkn, n_all, (dk_a * scale).to(DK.dtype.element_ty), DQK, 0, QA)
+        if QB > 0:
+            _store_rows(dkb, offs_n, sdkn, n_all, (dk_b * scale).to(DK.dtype.element_ty), DQK, QA, QB)
+    if DO_DV:
+        _store_rows(dvb, offs_n, sdvn, n_all, dv_a.to(DV_.dtype.element_ty), DV, 0, VA)
+        if VB > 0:
+            _store_rows(dvb, offs_n, sdvn, n_all, dv_b.to(DV_.dtype.element_ty), DV, VA, VB)
+    if GRAD_W and DO_DK:
         tl.atomic_add(DW + b64 * H + h64, tl.sum(gw, 0), sem="relaxed")
-    if GRAD_CW:
+    if GRAD_CW and DO_DK:
         tl.atomic_add(DCW + 2 * h64, tl.sum(ga, 0), sem="relaxed")
         tl.atomic_add(DCW + 2 * h64 + 1, tl.sum(ge, 0), sem="relaxed")
 
@@ -326,8 +336,16 @@ def _bwd_dq(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DQ, qk_scale, scale, H
 def _config(half: bool, n: int, width: int, kernel: str):
     """(BLOCK_M, BLOCK_N, num_warps, num_stages) of kernel "fwd", "dkdv" or "dq", fixed (see the module docstring)"""
     if half:                    # swept on an H20 (float16) at the atoms (48 x 4 x 2048, widths 76 / 79) and the tokens (48 x 16 x 256, 54 / 57)
+        if kernel in CONFIG_OVERRIDE:
+            return CONFIG_OVERRIDE[kernel]
+        if width == 64:         # one 64-wide block (mini_aligned): atoms 48 x 4 x 2048 forward + backward 11.6 ms (76 wide: 21.9), tokens 48 x 16 x 256 2.3 ms (2.6)
+            if n > 1024:
+                return {"fwd": (128, 64, 4, 3), "fused": (32, 64, 4, 3)}.get(kernel, (64, 64, 4, 2))
+            return {"fwd": (32, 32, 4, 2), "fused": (64, 64, 4, 1)}.get(kernel, (64, 64, 4, 2))
         if kernel == "fused":
             return (64, 64, 4, 2) if n > 1024 else (32, 128, 4, 2)
+        if kernel == "dv":
+            return (64, 64, 4, 2)
         return {"fwd": (128, 32, 4, 2), "dkdv": (32, 128, 8, 2), "dq": (128, 32, 4, 2)}[kernel]
     return {"fwd": (64, 32, 4, 2), "dkdv": (32, 64, 4, 2), "dq": (64, 32, 4, 2), "fused": (32, 64, 4, 3)}[kernel]
 
@@ -339,6 +357,8 @@ def _fused(half: bool, n: int) -> bool:
 
 
 FUSED_DQ = True
+SPLIT_DV = False            # dv in a separate launch (see _bwd_dkdv)
+CONFIG_OVERRIDE = {}        # {kernel: (BLOCK_M, BLOCK_N, warps, stages)}: the sweeps (scripts/diagnose)
 
 
 def _mode(dtype: torch.dtype) -> int:
@@ -404,10 +424,16 @@ def _attention_bwd(do: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.
     dq32 = torch.zeros(B, H, N, dqk, device=q.device, dtype=torch.float32) if fused else z
     bm, bn, warps, stages = _config(half, N, qa + qb, "fused" if fused else "dkdv")
     flags.update(BLOCK_M=bm, BLOCK_N=bn)
-    _bwd_dkdv[(triton.cdiv(N, bn), B * H)](
-        q, k, v, *common, do, lse, delta, dk, dvv, gw, gcw, dq32, scale * LOG2E, scale, H, N, sp,
-        *q.stride()[:3], *k.stride()[:3], *v.stride()[:3], *do.stride()[:3], *dk.stride()[:3], *dvv.stride()[:3],
-        GRAD_W=grad_w and pos is not None, GRAD_CW=grad_cw and ids is not None, FUSED_DQ=fused, num_warps=warps, num_stages=stages, **flags)
+    args = (q, k, v, *common, do, lse, delta, dk, dvv, gw, gcw, dq32, scale * LOG2E, scale, H, N, sp,
+            *q.stride()[:3], *k.stride()[:3], *v.stride()[:3], *do.stride()[:3], *dk.stride()[:3], *dvv.stride()[:3])
+    grads = dict(GRAD_W=grad_w and pos is not None, GRAD_CW=grad_cw and ids is not None, FUSED_DQ=fused)
+    if SPLIT_DV:                                                                  # dv in a launch of its own: fewer accumulators live in each
+        bm2, bn2, w2, s2 = _config(half, N, qa + qb, "dv")
+        _bwd_dkdv[(triton.cdiv(N, bn2), B * H)](*args, **{**grads, "GRAD_W": False, "GRAD_CW": False, "FUSED_DQ": False}, DO_DV=True, DO_DK=False,
+                                                num_warps=w2, num_stages=s2, **{**flags, "BLOCK_M": bm2, "BLOCK_N": bn2})
+        _bwd_dkdv[(triton.cdiv(N, bn), B * H)](*args, **grads, DO_DV=False, DO_DK=True, num_warps=warps, num_stages=stages, **flags)
+    else:
+        _bwd_dkdv[(triton.cdiv(N, bn), B * H)](*args, **grads, num_warps=warps, num_stages=stages, **flags)
     if fused:
         return dq32.to(q.dtype), dk, dvv, gw, gcw
     bm, bn, warps, stages = _config(half, N, qa + qb, "dq")

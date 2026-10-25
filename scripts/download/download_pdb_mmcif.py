@@ -206,12 +206,13 @@ def benchmark(base: str, out: Path, entries, args) -> None:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--out", default=str(ROOT / "data" / "raw"), help="the raw data folder (the files go to <out>/pdb_mmcif)")
+    ap.add_argument("--out", default=str(ROOT / "data" / "raw"), help="the raw data folder (the files go to <out>/pdb_mmcif_<date>)")
     ap.add_argument("--mirror", choices=sorted(MIRRORS), default="rcsb")
     ap.add_argument("--ids", nargs="*", default=None, help="only these PDB ids")
     ap.add_argument("--id-file", default=None, help="only the PDB ids in this file (whitespace separated)")
-    ap.add_argument("--procs", type=int, default=16, help="download processes")
-    ap.add_argument("--threads", type=int, default=8, help="threads (connections) per process")
+    ap.add_argument("--procs", type=int, default=1, help="download processes")
+    ap.add_argument("--threads", type=int, default=16, help="threads (connections) per process")
+    ap.add_argument("--date", default=time.strftime("%Y%m%d"), help="date stamp of the folder, <out>/pdb_mmcif_<date> (default: today)")
     ap.add_argument("--retries", type=int, default=8)
     ap.add_argument("--timeout", type=float, default=60.0)
     ap.add_argument("--dry-run", action="store_true")
@@ -223,7 +224,8 @@ def main(argv=None) -> int:
 
     base = MIRRORS[args.mirror]
     out = Path(args.out).expanduser().resolve()
-    root = out / SUBDIR
+    subdir = f"{SUBDIR}_{args.date}"
+    root = out / subdir
     root.mkdir(parents=True, exist_ok=True)
 
     ids = [i.lower() for i in (args.ids or [])]
@@ -256,7 +258,7 @@ def main(argv=None) -> int:
     present = sum(1 for d in entries for n in entries[d] if (root / d / n).exists())
     tag = write_raw_tag(root, source=base, description="PDB archive, mmCIF (.cif.gz), divided layout <middle two letters>/<id>.cif.gz",
                         entries_listed=n_all, entries_present=present, downloaded_last_run=ok, not_on_mirror=len(missing), failed_last_run=len(failed))
-    report = out / f"{SUBDIR}_failed.txt"
+    report = out / f"{subdir}_failed.txt"
     print(f"[done] {ok} downloaded ({nbytes / 2**30:.1f} GiB, {secs / 60:.1f} min), {present}/{n_all} present; tag {tag}")
     if failed:
         report.write_text("\n".join(sorted(failed)) + "\n")

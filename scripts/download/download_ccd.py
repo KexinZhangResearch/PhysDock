@@ -6,7 +6,7 @@
     python scripts/download/download_ccd.py --split                 # also every component as its own file, ccd/split/<first letter>/<ID>.cif (~45k files)
     python scripts/download/download_ccd.py --only components       # only the main dictionary
 
-Files (in <out>/ccd):
+Files (in <out>/ccd_<date>):
   components.cif.gz        the whole CCD, every chemical component of the PDB (one mmCIF block per component: atoms, bonds, ideal / model coordinates); ~120 MB
   aa-variants-v1.cif.gz    protonation variants of the standard amino acids
   chem_comp_model.cif.gz   the CCD model coordinates from the CSD (component-models)
@@ -23,6 +23,7 @@ import json
 import shutil
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -106,29 +107,34 @@ def split_components(src: Path, dest: Path) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--out", default=str(ROOT / "data" / "raw"), help="the raw data folder (the files go to <out>/ccd)")
+    ap.add_argument("--out", default=str(ROOT / "data" / "raw"), help="the raw data folder (the files go to <out>/ccd_<date>)")
     ap.add_argument("--mirror", choices=sorted(MIRRORS), default="rcsb")
     ap.add_argument("--only", nargs="+", choices=sorted(FILES), default=None, help="only these files")
     ap.add_argument("--split", action="store_true", help="also one file per component, ccd/split/<first character>/<ID>.cif (gemmi)")
+    ap.add_argument("--date", default=time.strftime("%Y%m%d"), help="date stamp of the folder, <out>/ccd_<date> (default: today)")
+    ap.add_argument("--threads", type=int, default=16, help="parallel downloads")
     ap.add_argument("--retries", type=int, default=8)
     ap.add_argument("--timeout", type=float, default=120.0)
     args = ap.parse_args(argv)
     use_dns_cache()
 
     base = MIRRORS[args.mirror]
-    root = Path(args.out).expanduser().resolve() / "ccd"
+    root = Path(args.out).expanduser().resolve() / f"ccd_{args.date}"
     root.mkdir(parents=True, exist_ok=True)
-    status = {}
-    for key in args.only or FILES:
-        rel = FILES[key]
-        print(f"[ccd] {key}: {base}/{rel}")
-        status[key] = download(f"{base}/{rel}", root / Path(rel).name, args.retries, args.timeout)
-        print(f"  {status[key]}")
+    keys = args.only or list(FILES)
+
+    def one(key):                                                            # same sub-folders as the remote: <root>/<rel>
+        dest = root / FILES[key]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        print(f"[ccd] {key}: {base}/{FILES[key]}")
+        return download(f"{base}/{FILES[key]}", dest, args.retries, args.timeout)
+    with ThreadPoolExecutor(args.threads) as ex:
+        status = dict(zip(keys, ex.map(one, keys)))
     counts = {f"{k}_file": FILES[k].split("/")[-1] for k in status}
     if args.split:
-        if not (root / "components.cif.gz").exists():
+        if not (root / FILES["components"]).exists():
             raise SystemExit("--split needs components.cif.gz (download it first)")
-        counts["components_split"] = split_components(root / "components.cif.gz", root / "split")
+        counts["components_split"] = split_components(root / FILES["components"], root / "split")
     tag = write_raw_tag(root, source=base, description="PDB Chemical Component Dictionary (components.cif.gz) and companion files", **counts)
     print(f"[done] {root}  ({', '.join(f'{k}: {v}' for k, v in status.items())}); tag {tag}")
     return 0

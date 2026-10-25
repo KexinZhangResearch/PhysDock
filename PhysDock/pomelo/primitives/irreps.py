@@ -89,6 +89,9 @@ class TypedLinear(nn.Module):
         return out
 
 
+ALIGN = 0                   # linear_many: output widths padded to a multiple of this with zero rows (0: off; 16 measured 2% slower at mini_aligned)
+
+
 def linear_many(x: Feats, layers) -> list:
     """the outputs of several linear maps of the same input, [layer(x) for layer in layers], with one matrix product per kind: the weights of the layers that read a
     kind concatenated (the input read once, one wider GEMM instead of several). layers: TypedLinear, or nn.Linear (a map of the "0e" channels). The biases are added
@@ -99,8 +102,12 @@ def linear_many(x: Feats, layers) -> list:
         ws = [(i, w[k]) for i, w in enumerate(weights) if k in w]
         if not ws:
             continue
-        y = F.linear(x[k], ws[0][1] if len(ws) == 1 else torch.cat([w for _, w in ws], 0))
-        parts = [y] if len(ws) == 1 else y.split([w.shape[0] for _, w in ws], -1)
+        w = ws[0][1] if len(ws) == 1 else torch.cat([w for _, w in ws], 0)
+        rows = w.shape[0]
+        if ALIGN and rows % ALIGN and rows > ALIGN:                                     # the output width a multiple of ALIGN: zero rows, sliced off (16-byte aligned rows)
+            w = torch.cat([w, w.new_zeros(ALIGN - rows % ALIGN, w.shape[1])], 0)
+        y = F.linear(x[k], w)
+        parts = y[..., :rows].split([w_.shape[0] for _, w_ in ws], -1)
         for (i, _), part in zip(ws, parts):
             outs[i][k] = part
     for i, l in enumerate(layers):

@@ -30,7 +30,7 @@ class Pomelo(nn.Module):
         if backend not in ("torch", "triton"):
             raise ValueError(f"backend must be torch or triton, got {backend!r}")
         self.kernel_backend = backend                       # triton: PhysDock.pomelo.kernels (the model config's backend, as PhysDock's model.backend=triton)
-        if backend == "triton":
+        if backend == "triton":                             # the attention kernels (the TypedTransition kernel is slower than compiled torch: opt-in, set_kernel_backend)
             self.set_attention_backend("triton", "triton")
 
     def forward(self, batch):
@@ -55,6 +55,13 @@ class Pomelo(nn.Module):
         conds = self.dit.condition(batch, self.diffusion_conditioning(batch))
         x = self.diffuser.sample(self.dit, batch, conds, batch["atom_mask"], num_sample, steps)
         return x * self.sigma_data
+
+    def set_kernel_backend(self, backend: str = "triton") -> None:
+        """the backend of the other fused layers of the DiT blocks (PhysDock.pomelo.kernels): "torch" or "triton" """
+        from PhysDock.pomelo.primitives.transformers import TypedTransition
+        for mod in self.modules():
+            if isinstance(mod, TypedTransition):
+                mod.backend = backend
 
     def set_attention_backend(self, atom: str = "math", token: str = "math") -> None:
         """the backend of the atom and of the token attentions: an SDPA backend of PhysDock.pomelo.primitives.attentions.BACKENDS or "triton" """

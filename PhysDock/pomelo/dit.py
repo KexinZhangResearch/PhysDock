@@ -57,13 +57,13 @@ class DiTBlock(nn.Module):
     per channel by (1 + scale) (every kind: an even number keeps the kind), shifted on 0e only, the update multiplied per channel by a gate; scale, shift, gate and the weights
     w_h of the distance term are functions of the time embedding of the sample."""
 
-    def __init__(self, mult: Mult, heads: int, cfg: Config, product_channels: int) -> None:
+    def __init__(self, mult: Mult, heads: int, cfg: Config, product_channels: int, head_mult: Mult = None) -> None:
         super().__init__()
         self.mult = {k: c for k, c in mult.items() if c}
         self.product = GeometricProduct(self.mult, self.mult, product_channels)
         self.product.norm = None                                                                 # the AdaLN normalises (the sublayers are called normed)
-        self.attention = GlobalAttention(self.mult, heads, cfg.rope_res, cfg.rope_chain, cfg.direction_length, chain_codes=cfg.chain_codes)
-        self.transition = TypedTransition(self.mult)
+        self.attention = GlobalAttention(self.mult, heads, cfg.rope_res, cfg.rope_chain, cfg.direction_length, chain_codes=cfg.chain_codes, head_mult=head_mult)
+        self.transition = TypedTransition(self.mult, align=cfg.hidden_align)
         self.transition.norm = None
         self.norm = TypedNorm(self.mult, affine=False)
         self.width = sum(self.mult.values())
@@ -120,11 +120,11 @@ class PomeloDiT(nn.Module):
         self.cond_a_token = NormLinear(ss, sa, bias=False)                                     # + the token conditions broadcast to the atoms (PhysDock: s -> a)
         self.noisy_in = TypedLinear({"0e": 2, "0o": 1, "1o": 6, "1e": 3}, ma, bias=False)                   # the noisy sample and the reference conformer
         self.templ_in = TypedLinear({"1o": 3, "1e": 1}, {"1o": ms["1o"], "1e": ms["1e"]}, bias=False)         # the template
-        atom = lambda: DiTBlock(ma, cfg.heads_atom, cfg, cfg.atom_product_channels)
+        atom = lambda: DiTBlock(ma, cfg.heads_atom, cfg, cfg.atom_product_channels, cfg.head_mult_a)
         self.atom_enc = nn.ModuleList([atom() for _ in range(cfg.n_atom_blocks)])
         self.pool_norm, self.pool_lin = TypedNorm(ma), TypedLinear(ma, ms)                     # PhysDock: silu(linear_downscale(x)), mean over the token
         self.cond_s = NormLinear(ss, ss)
-        self.token_blocks = nn.ModuleList([DiTBlock(ms, cfg.heads_token, cfg, cfg.token_product_channels) for _ in range(cfg.n_token_blocks)])
+        self.token_blocks = nn.ModuleList([DiTBlock(ms, cfg.heads_token, cfg, cfg.token_product_channels, cfg.head_mult_s) for _ in range(cfg.n_token_blocks)])
         self.unpool = NormLinear(ms, ma)
         self.atom_dec = nn.ModuleList([atom() for _ in range(cfg.n_atom_blocks)])
         self.head_product = GeometricProduct(ma, {"1o": 8}, channels=8)
