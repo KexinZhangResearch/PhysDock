@@ -1,4 +1,4 @@
-"""Pair relations as single features, for the models without a pair representation (Pomelo, SingleTrack, SingleTrackFold):
+"""Pair relations as single features, for Pomelo (no pair representation):
 
   the bond graph of the ligands (and of every other component tokenised per atom: token_bonds, ligand_pair_feat; the topological distance d_token is not used)
     bond_graph          the adjacency of every edge feature: bond type (single, double, triple, aromatic, other), bond order, in ring, conjugated, aromatic

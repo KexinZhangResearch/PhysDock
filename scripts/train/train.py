@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train PhysDock with Lightning (config: configs/train.yaml; logs to wandb, run `wandb login` once).
+"""Train PhysDock or Pomelo with Lightning (configs/train_physdock.yaml, configs/train_pomelo.yaml; logs to wandb, run `wandb login` once).
 
     python scripts/train/train.py                                   # medium size (the current structure), 1 GPU
     python scripts/train/train.py trainer=ddp                       # all GPUs of the node
@@ -8,7 +8,8 @@
     python scripts/train/train.py hydra.run.dir=logs/train/<run>   # a fixed run directory: started again, the run resumes from its newest checkpoint
     python scripts/train/train.py ckpt_path=<file>.ckpt             # resume this checkpoint
     python scripts/train/train.py compile=true logger.offline=true  # torch.compile, wandb offline (wandb sync later)
-    python scripts/train/train.py model=pomelo_mini                 # the Pomelo network (PhysDock/pomelo) in place of the encoder and decoder
+    python scripts/train/train.py --config-name train_pomelo        # Pomelo (PhysDock/pomelo, configs/pomelo), 6:1:2:1
+    python scripts/train/train.py --config-name train_pomelo model=tiny model.backend=triton compile=true
 (scripts/train/launch.sh starts it under torchrun, on one or several nodes, and restarts it after a crash)
 """
 import os
@@ -57,7 +58,7 @@ class TextLog(L.Callback):
             print(f"step {step} x_mse {h[0]:.4f} slddt {h[1]:.4f} gnorm(pre-clip) {h[2]:.1f}  {(time.time() - self.t0) / max(1, step - self.start):.2f} s/step", flush=True)
 
 
-@hydra.main(config_path="../../configs", config_name="train", version_base="1.3")
+@hydra.main(config_path="../../configs", config_name="train_physdock", version_base="1.3")
 def main(cfg: DictConfig) -> None:
     set_matmul_precision(cfg.matmul_precision)
     L.seed_everything(cfg.seed)
@@ -72,11 +73,11 @@ def main(cfg: DictConfig) -> None:
     datamodule = PhysDockDataModule(features=to_dict(cfg.features), val_features=to_dict(cfg.val_features),
                                     **to_dict(cfg.data))
     module = PhysDockLitModule(model=to_dict(cfg.model), loss=to_dict(cfg.loss), optim=optim,
-                               init_from=cfg.init_from, val=to_dict(cfg.val), grad_stats=cfg.grad_stats)
-    if any(cfg.model.get(k) for k in ("pomelo", "singletrack", "singletrack_simple", "singletrack_fold")):  # Pomelo / SingleTrack(Simple): their own blocks (no Stack), compiled per block; no activation checkpointing
-        if cfg.trainer.precision in ("16-mixed", "bf16-mixed") and getattr(module.model, "kernel_backend", "torch") != "triton":
+                               init_from=cfg.init_from, val=to_dict(cfg.val), grad_stats=cfg.grad_stats, network=cfg.network)
+    if cfg.network == "pomelo":                                  # its own blocks (no Stack), compiled per block
+        if cfg.trainer.precision in ("16-mixed", "bf16-mixed") and module.model.kernel_backend != "triton":
             module.model.set_attention_backend("efficient", "efficient")      # half precision: the memory-efficient SDPA kernel (no [N, N] logits)
-        module.model.prepare_training(compile=cfg.compile)
+        module.model.prepare_training(compile=cfg.compile, checkpoint_blocks=cfg.checkpoint_blocks)
         if cfg.compile:
             _compile_method(module.loss_fn, "terms")
     else:

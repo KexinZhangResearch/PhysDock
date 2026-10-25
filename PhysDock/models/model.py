@@ -17,8 +17,8 @@ from PhysDock.models.primitives import Linear, SharedBiasAttention, set_attentio
 
 
 class PhysDock(nn.Module):
-    """Built from the model config (configs/model/*.yaml; c_z, sigma_data, distogram_bins and the channels from
-    configs/model/global.yaml). Encoder and decoder keep the checkpoint names
+    """Built from the model config (configs/physdock/model/*.yaml; c_z, sigma_data, distogram_bins and the channels from
+    configs/physdock/global.yaml). Encoder and decoder keep the checkpoint names
     ``diffusion_conditioning`` and ``dit``.
 
     Args:
@@ -30,7 +30,7 @@ class PhysDock(nn.Module):
         distogram_bins: distogram head bins
         skip_padding: the Triton attentions skip the padding at the end of a padded crop (see SharedBiasAttention.valid_length; only pays
             on a single GPU or batched padded inference, not in data-parallel training where the fullest crop sets the speed)
-        legacy: the structure of the released parameters (configs/model/released.yaml): the raw attention gate after the output projection, no
+        legacy: the structure of the released parameters (configs/physdock/model/released.yaml): the raw attention gate after the output projection, no
             head gate in the DiT, atom attention of the encoder to all atoms, linear_v, no norm + linear of s and z before the token DiT. The current
             structure (False) has the sigmoid head gates, the others as listed.
         backend: "torch" or "triton" for every kernel-level module (attention, triangle update, SwiGLU feed-forwards, pair bias; see
@@ -54,7 +54,7 @@ class PhysDock(nn.Module):
 
     @classmethod
     def from_config(cls, cfg) -> "PhysDock":
-        """Model from a model config (DictConfig of configs/model/*.yaml or a plain dict)."""
+        """Model from a model config (DictConfig of configs/physdock/model/*.yaml or a plain dict)."""
         from PhysDock.configs import to_dict
         return cls(**to_dict(cfg))
 

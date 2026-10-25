@@ -1,4 +1,8 @@
-"""Access to the Hydra configs in <repo>/configs from Python (outside of a @hydra.main script)."""
+"""Access to the Hydra configs in <repo>/configs from Python (outside of a @hydra.main script).
+
+The configs of the two models are apart: configs/physdock/{model/, features, data, loss, global}.yaml and configs/pomelo/{model/, features, data, loss,
+global}.yaml, composed by configs/train_physdock.yaml / configs/train_pomelo.yaml (each adds its own tree to the search path); configs/trainer/ is shared,
+configs/{infer,redocking,screening}.yaml are PhysDock's."""
 import os
 from pathlib import Path
 
@@ -12,7 +16,7 @@ if not OmegaConf.has_resolver("div"):                          # ${div:a,b} = a 
 
 
 def compose(config_name: str, overrides=()) -> DictConfig:
-    """Compose a config of configs/ (e.g. "train", "model/medium") with Hydra override strings."""
+    """Compose a config of configs/ (e.g. "train_physdock", "train_pomelo", "infer") with Hydra override strings."""
     from hydra import compose as hydra_compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
 
@@ -22,9 +26,10 @@ def compose(config_name: str, overrides=()) -> DictConfig:
         return hydra_compose(config_name=config_name, overrides=list(overrides))
 
 
-def model_config(name: str = "medium", overrides=()) -> DictConfig:
-    """configs/model/<name>.yaml ("medium": the current structure, "released": the structure of the released parameters); overrides e.g. ["model/diffusion=linear"]."""
-    return compose(f"model/{name}", overrides).model
+def model_config(name: str = "medium", overrides=(), family: str = "physdock") -> DictConfig:
+    """configs/<family>/model/<name>.yaml, resolved in the training config of the family. PhysDock: "medium" (the current structure), "released" (the
+    structure of the released parameters); Pomelo (family="pomelo"): "r6121", "tiny". Overrides e.g. ["model.encoder.no_blocks_pairformer=8"]."""
+    return compose(f"train_{family}", [f"model={name}", *overrides]).model
 
 
 def to_dict(cfg) -> dict:

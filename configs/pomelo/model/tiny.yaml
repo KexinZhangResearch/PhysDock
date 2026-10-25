@@ -1,0 +1,14 @@
+# A small Pomelo for tests (the ratio of r6121: 2 heads of 24 / 4 / 8 / 4 in both streams; atom DiTs 1 + 1, token DiT 2).
+defaults:
+  - r6121
+  - _self_
+
+encoder:
+  c_a: {"0e": 48, "0o": 8, "1o": 16, "1e": 8}
+  c_s: {"0e": 48, "0o": 8, "1o": 16, "1e": 8}
+decoder:
+  c_t: 128
+  no_heads_atom: 2
+  no_heads_token: 2
+  no_blocks_atom: 1
+  no_blocks_dit: 2

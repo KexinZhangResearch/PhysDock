@@ -1,8 +1,0 @@
-# Pomelo with the ratio 0e : 0o : 1o : 1e = 6 : 1 : 2 : 1 everywhere: every attention head 24 / 4 / 8 / 4 (64 numbers), the atom stream 4 heads of it, the token stream
-# 16 heads (PhysDock.pomelo.configs.HEAD_6121; the ablation of the ratios: logs/train/ratio_*). 50.7M parameters.
-#   python scripts/train/train.py model=pomelo_6121 model.backend=triton
-defaults:
-  - pomelo_mini
-  - _self_
-
-pomelo: r6121

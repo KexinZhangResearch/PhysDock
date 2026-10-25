@@ -1,0 +1,46 @@
+# Pomelo training (configs/pomelo: model/, features, data, loss, global; trainer/ is shared with configs/train_physdock.yaml).
+# python scripts/train/train.py --config-name train_pomelo [overrides], e.g.
+#   python scripts/train/train.py --config-name train_pomelo model.backend=triton compile=true
+#   python scripts/train/train.py --config-name train_pomelo model=tiny trainer.max_steps=200 data.samples_per_epoch=100     (quick test)
+#   python scripts/train/train.py --config-name train_pomelo trainer=ddp hydra.run.dir=logs/train/<run>
+defaults:
+  - model: r6121                  # pomelo/model/{r6121,tiny}.yaml
+  - features@features             # pomelo/features.yaml: training featurisation
+  - features@val_features         # validation featurisation (inference settings)
+  - loss@loss                     # pomelo/loss.yaml
+  - data@data                     # pomelo/data.yaml
+  - trainer: default              # trainer/{default,ddp}.yaml: trainer, optim, ema, checkpoint, logger
+  - _self_
+
+task_name: train
+network: pomelo                   # the model class (PhysDock.pomelo.Pomelo)
+root_dir: ${oc.env:PHYSDOCK_ROOT}
+output_dir: ${hydra:runtime.output_dir}   # logs/train/<time>: checkpoints, wandb, .hydra
+ccd: ${root_dir}/data/ccd_id_meta_data.pkl.gz
+seed: 42
+init_from: null                   # start from these weights (params.pt, Lightning or Uni-Core checkpoint)
+ckpt_path: auto                   # resume this Lightning checkpoint (weights, optimiser, EMA, step); auto: the newest complete one of
+                                  # ${output_dir}/checkpoints (none: start from scratch); null: always start from scratch
+compile: false                    # torch.compile every DiT block, the condition encoder and the parts of the decoder between the blocks (Pomelo.prepare_training)
+checkpoint_blocks: false          # activation checkpointing of every DiT block (less memory, one more forward)
+matmul_precision: auto          # float32 matmuls: auto = TF32 if the GPU supports it; highest = full float32
+progress_refresh: 20            # steps between updates of the progress bar (in a log file: one line per update)
+text_log_every: 100             # steps between the text lines of the losses (means of x_mse, smooth lDDT, gradient norm, s / step); 0: none
+
+val:                              # validation: diffusion loss, then sampling + structure metrics
+  num_samples: 5
+  steps: 20
+
+trainer:
+  precision: 16-mixed             # Pomelo trains in float16 (the shared trainer/default.yaml: 32)
+
+hydra:
+  searchpath:                     # model/, features, loss, data, global of Pomelo
+    - file://${oc.env:PHYSDOCK_ROOT}/configs/pomelo
+  run:
+    dir: ${root_dir}/logs/${task_name}/${now:%Y-%m-%d_%H-%M-%S}
+  sweep:
+    dir: ${root_dir}/logs/${task_name}/multirun/${now:%Y-%m-%d_%H-%M-%S}
+    subdir: ${hydra.job.num}
+  job:
+    chdir: false

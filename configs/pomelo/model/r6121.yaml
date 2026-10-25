@@ -1,0 +1,69 @@
+# Pomelo (PhysDock.pomelo.model.Pomelo): O(3)-equivariant typed features (0e, 0o, 1o, 1e), one DiT trunk without a pair representation. The ratio
+# 0e : 0o : 1o : 1e = 6 : 1 : 2 : 1 everywhere: every attention head 24 / 4 / 8 / 4 channels (64 numbers), the atom stream 4 heads of it, the token stream 16 heads
+# (the ablation of the ratios: logs/train/ratio_*). 50.7M parameters.
+#   python scripts/train/train.py --config-name train_pomelo model.backend=triton
+# Channels in the encoder; the decoder takes them from there. sigma_data / sigma_data_conformer come from configs/pomelo/global.yaml (config root `global`).
+defaults:
+  - /global@_global_.global
+  - _self_
+
+sigma_data: ${global.sigma_data}
+num_augmentation_sample: 48     # noisy samples per structure in training
+backend: torch                  # attention: torch (SDPA) | triton (PhysDock.pomelo.kernels; same matmul precision as torch)
+
+encoder:                        # ConditionEncoder: PhysDock's features -> the conditions of the DiT, once per structure
+  c_a: {"0e": 96, "0o": 16, "1o": 32, "1e": 16}       # atom stream: the scalar kinds (0e, 0o) of it are the atom conditions
+  c_s: {"0e": 384, "0o": 64, "1o": 128, "1e": 64}     # token stream
+  ref_dim: 167                  # per-atom reference features (see PhysDock.data.FEATURES)
+  target_dim: 65                # per-token target features
+  key_res_dim: 7                # key-residue (PLIP) flags
+  ligand_graph: true            # the bond graph of the ligands as atom features (PhysDock.pomelo.primitives.relations): RWSE, bonds of every edge feature
+  rwse_steps: 16                # RWSE: the return probabilities after 1 .. rwse_steps steps
+  no_rounds_bond: 2             # rounds of the message passing along the bonds (0: none)
+  rope_res: 9                   # RoPE frequencies of the residue index / of the chain index on the 0e channels of a head (3 / 8, 1 / 8 of them)
+  rope_chain: 3
+  chain_codes: 16               # the same chain / entity as columns of q and k (random orthonormal codes, exact up to this many chains; 0: none)
+  sigma_data_conformer: ${global.sigma_data_conformer}
+
+decoder:                        # AllAtomDecoder: atom DiT -> pool to tokens -> token DiT -> unpool -> atom DiT, every stream all four kinds
+  c_a: ${..encoder.c_a}
+  c_s: ${..encoder.c_s}
+  c_t: 256                      # time embedding
+  c_head_atom: {"0e": 24, "0o": 4, "1o": 8, "1e": 4}  # the channels of every kind in one attention head (q, k, v); null: the stream's / heads
+  c_head_token: {"0e": 24, "0o": 4, "1o": 8, "1e": 4}
+  no_heads_atom: 4
+  no_heads_token: 16
+  no_blocks_atom: 3             # atom DiT encoder and decoder
+  no_blocks_dit: 12             # token DiT
+  c_product_atom: 16            # channels of every product of the GeometricProduct of an atom / token block
+  c_product_token: 32
+  hidden_align: null            # TypedTransition: every hidden width a multiple of this per kind (null: round(8 / 3 C))
+  rope_res: ${..encoder.rope_res}
+  rope_chain: ${..encoder.rope_chain}
+  chain_codes: ${..encoder.chain_codes}
+  centroid_length: 16.0         # the input vector x - centroid squashed at this length (units of sigma_data_conformer)
+  direction_length: 8.0         # the direction messages squashed at this length
+  zero_gates: true              # the AdaLN gates start at 0 (AdaLN-Zero)
+
+diffusion:
+  # EDM variance exploding (PhysDock.models.diffusion, as PhysDock): z = x + t * e on normalised coordinates; lengths and noise levels in units of sigma_data
+  type: edm_ve
+  trans_scale: ${div:1.0,${global.sigma_data}}  # random translation std of the training samples: 1 Angstrom
+  noise_conditioning: af3         # ln(t) / 4; legacy (released parameters): t_A * ln(t) / 4 (t_A = noise level in Angstrom)
+  legacy_noise_scale: ${global.sigma_data}      # t_A = legacy_noise_scale * t (noise level in Angstrom)
+  time_sampler:                   # training noise levels: ln(s) ~ N(mean, std^2)
+    mean: -1.2
+    std: 1.5
+    min_of: 1                     # > 1: the smallest of min_of draws (ablation: 2)
+  noise_schedule:                 # Karras schedule of the sampler; s_min 4e-3 as in the released code
+    s_min: 4.0e-3
+    s_max: 160.0
+    rho: 7.0
+  sampler:                        # AF3 Alg. 18
+    gamma_0: 0.8
+    gamma_min: ${div:1.0,${global.sigma_data}}    # no churn at noise levels <= 1 Angstrom
+    noise_scale: 1.003
+    step_scale: 1.5
+    ode_step_scale: 1.0
+    trans_scale: ${div:1.0,${global.sigma_data}}  # random translation before every step: 1 Angstrom
+

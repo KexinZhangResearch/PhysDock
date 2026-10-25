@@ -1,3 +1,4 @@
+# PhysDock training (configs/physdock: model/, features, data, loss, global; trainer/ is shared with configs/train_pomelo.yaml).
 # python scripts/train/train.py [overrides], e.g.
 #   python scripts/train/train.py trainer=ddp                          # all GPUs of the node
 #   python scripts/train/train.py model=toy trainer.max_steps=200 data.samples_per_epoch=100     (quick test)
@@ -5,15 +6,16 @@
 #   python scripts/train/train.py hydra.run.dir=logs/train/<run>   (a fixed run directory resumes from its newest checkpoint)
 #   python scripts/train/train.py compile=true logger.offline=true
 defaults:
-  - model: medium                 # model/{toy,tiny,small,medium,full,medium_linear}.yaml (the current structure); released: the structure of the released parameters
-  - model@features: features      # training featurisation
-  - model@val_features: features  # validation featurisation (inference settings)
-  - model@loss: loss
-  - model@data: data
+  - model: medium                 # physdock/model/{toy,tiny,small,medium,full,medium_linear,mini_p2,physdock_base}.yaml (the current structure); released: the structure of the released parameters
+  - features@features             # physdock/features.yaml: training featurisation
+  - features@val_features         # validation featurisation (inference settings)
+  - loss@loss                     # physdock/loss.yaml
+  - data@data                     # physdock/data.yaml
   - trainer: default              # trainer/{default,ddp}.yaml: trainer, optim, ema, checkpoint, logger
   - _self_
 
 task_name: train
+network: physdock                 # the model class (PhysDock.models.model.PhysDock)
 root_dir: ${oc.env:PHYSDOCK_ROOT}
 output_dir: ${hydra:runtime.output_dir}   # logs/train/<time>: checkpoints, wandb, .hydra
 ccd: ${root_dir}/data/ccd_id_meta_data.pkl.gz
@@ -44,6 +46,8 @@ val:                              # validation: diffusion loss, then sampling + 
   steps: 20
 
 hydra:
+  searchpath:                     # model/, features, loss, data, global of PhysDock
+    - file://${oc.env:PHYSDOCK_ROOT}/configs/physdock
   run:
     dir: ${root_dir}/logs/${task_name}/${now:%Y-%m-%d_%H-%M-%S}
   sweep:

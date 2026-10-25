@@ -1,5 +1,5 @@
 """Training loss (PhysDock2 style): aligned MSE, ligand-frame MSE, smooth lDDT (all pairs and within each conformer)
-and distogram. S = number of noisy samples; weights and settings come from configs/model/loss.yaml.
+and distogram. S = number of noisy samples; weights and settings come from configs/physdock/loss.yaml.
 
 The model returns normalised coordinates (Angstrom / sigma_data) and noise levels. The MSE terms are computed on them
 with the EDM weight in normalised form, (1 + t^2) / t^2 / 3 (= (t_A^2 + sigma^2) / (t_A sigma)^2 / 3 times the
@@ -94,7 +94,7 @@ def distogram_loss(p_distogram, x_gt, token_mask, token_to_pseudo_beta_atom, min
 
 
 class PhysDockLoss(nn.Module):
-    """Weighted sum of the loss terms; a non-finite term is logged and replaced by 0. Settings: configs/model/loss.yaml.
+    """Weighted sum of the loss terms; a non-finite term is logged and replaced by 0. Settings: configs/physdock/loss.yaml.
 
     Args:
         sigma_data: data scale (Angstrom) of the normalised model outputs (for the Angstrom-based terms)

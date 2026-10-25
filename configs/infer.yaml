@@ -5,8 +5,8 @@
 #       sampling.physics_correction=true features.use_pocket=true features.use_key_res=true features.crop_size=256
 # Output: ligand/receptor/system _gt and _pred_<k> files and summary.json in output_dir (plus .hydra/ with the config).
 defaults:
-  - model: released               # model/*.yaml; the structure of the released parameters (the current structure: medium)
-  - model@features: features      # featurisation, see model/features.yaml
+  - model: released               # physdock/model/*.yaml; the structure of the released parameters (the current structure: medium)
+  - features@features             # featurisation, see physdock/features.yaml
   - _self_
 
 task_name: infer
@@ -33,13 +33,15 @@ sampling:
   num_confs: 128                # RDKit reference conformers
   rho: 1000                     # Karras noise schedule power
 
-features:                       # overrides of model/features.yaml (released single-system defaults)
+features:                       # overrides of physdock/features.yaml (released single-system defaults)
   crop_size: null
   pocket_cutoff: 10.0
   use_pocket: false
   use_key_res: false
 
 hydra:
+  searchpath:                     # model/ and features of PhysDock
+    - file://${oc.env:PHYSDOCK_ROOT}/configs/physdock
   run:
     dir: ${output_dir}
   job:

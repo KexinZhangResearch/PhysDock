@@ -19,7 +19,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from PhysDock.pomelo.primitives import geometry as G
-from PhysDock.pomelo.relations import code_columns
+from PhysDock.pomelo.primitives.relations import code_columns
 from PhysDock.pomelo.primitives.irreps import Feats, Mult, TypedLinear, linear_many
 
 KINDS = G.KINDS
@@ -86,31 +86,32 @@ def distance_columns(pq: torch.Tensor, pk: torch.Tensor, w: torch.Tensor, scale:
 class _TypedAttention(nn.Module):
     """the shared part: typed q, k, v (one matmul per kind), the q / k norms, RoPE, the distance columns, the output gates and projection.
 
-    head_mult (default None: the stream's channels / heads, the layout of the trained presets): the channels of every kind in one head of q and k, independent of the
+    c_head (default None: the stream's channels / no_heads): the channels of every kind in one head of q and k, independent of the
     stream (the projections map between them), chosen so that a head is a power of two wide: {0e 32, 0o 8, 1o 4, 1e 4} = 32 + 8 + 3 * 4 + 3 * 4 = 64. The positions
     are then one of the 1o value channels of every head (the last), so v is as wide as q and k, and the direction message replaces that channel at the output (the
-    output of the attention: the head channels again, every kind a multiple of the heads). Without head_mult the positions are appended to v (Dv = D + 3) and the
+    output of the attention: the head channels again, every kind a multiple of the heads). Without c_head the positions are appended to v (Dv = D + 3) and the
     direction messages to the 1o channels of the output (1o: C + heads)."""
 
-    def __init__(self, mult: Mult, heads: int, rope_res: int, rope_chain: int, direction_length: float, zero_init: bool = False, chain_codes: int = 0,
-                 head_mult: Mult = None) -> None:
+    def __init__(self, mult: Mult, no_heads: int, rope_res: int, rope_chain: int, direction_length: float, zero_init: bool = False, chain_codes: int = 0,
+                 c_head: Mult = None) -> None:
         super().__init__()
         if set(mult) != set(KINDS):
             raise ValueError(f"the stream needs the four kinds, got {dict(mult)}")
+        heads = no_heads
         self.mult, self.heads, self.direction_length = dict(mult), heads, direction_length
-        self.value_position = head_mult is not None
-        if head_mult is None:
+        self.value_position = c_head is not None
+        if c_head is None:
             if any(c % heads for c in mult.values()):
                 raise ValueError(f"the channels {dict(mult)} of the stream must be divisible by the heads {heads}")
-            head_mult = {k: c // heads for k, c in self.mult.items()}
-        elif set(head_mult) != set(KINDS) or head_mult["1o"] < 2:
-            raise ValueError(f"head_mult needs the four kinds and at least two 1o channels (one of them the positions), got {dict(head_mult)}")
-        self.hmult = dict(head_mult)
+            c_head = {k: c // heads for k, c in self.mult.items()}
+        elif set(c_head) != set(KINDS) or c_head["1o"] < 2:
+            raise ValueError(f"c_head needs the four kinds and at least two 1o channels (one of them the positions), got {dict(c_head)}")
+        self.hmult = dict(c_head)
         if 2 * (rope_res + rope_chain) > self.hmult["0e"]:
             raise ValueError("RoPE needs 2 * (rope_res + rope_chain) <= the 0e channels of a head")
         self.rope_res, self.rope_chain = rope_res, rope_chain
         self.backend = "math"                         # matmul + softmax + matmul on the TF32 tensor cores: the fastest here (the memory-efficient kernel: fp32 on CUDA cores)
-        self.fused_pack = True                        # triton backend with head_mult: the packing kernels of PhysDock.pomelo.kernels.pack
+        self.fused_pack = True                        # triton backend with c_head: the packing kernels of PhysDock.pomelo.kernels.pack
         self.qk_mult = {k: c * heads for k, c in self.hmult.items()}                                # the channels of q and of k
         self.v_mult = {k: c * heads - (heads if self.value_position and k == "1o" else 0) for k, c in self.hmult.items()}   # learned values (positions: the rest)
         self.qkv = TypedLinear(self.mult, {k: 2 * self.qk_mult[k] + self.v_mult[k] for k in KINDS})
@@ -124,12 +125,12 @@ class _TypedAttention(nn.Module):
             self.mult_cat = {k: c + (heads if k == "1o" else 0) for k, c in self.mult.items()}      # + the direction message of every head
         self.gate = nn.Linear(self.mult["0e"], sum(self.mult_cat.values()))
         self.out = TypedLinear(self.mult_cat, self.mult, zero_init=zero_init)
-        # w_h [same chain], w'_h [same entity] in the logits (PhysDock.pomelo.relations: codes in q and k); 0 at the start
+        # w_h [same chain], w'_h [same entity] in the logits (PhysDock.pomelo.primitives.relations: codes in q and k); 0 at the start
         self.code_weight = nn.Parameter(torch.zeros(heads, 2)) if chain_codes else None
 
     def heads_qkv(self, x: Feats, angles: torch.Tensor, pos: torch.Tensor = None):
         """-> q, k [B, H, N, D], v [B, H, N, Dv]: the kinds flattened (0e first), after the q / k norms and the RoPE; the output gates (sigmoid) are computed in the same
-        matrix product of the 0e channels (returned as the fourth output). With head_mult (value_position) pos [B, N, 3] is the last 1o value channel of every head:
+        matrix product of the 0e channels (returned as the fourth output). With c_head (value_position) pos [B, N, 3] is the last 1o value channel of every head:
         Dv = D"""
         H = self.heads
         qkv, g = linear_many(x, [self.qkv, self.gate])
@@ -164,7 +165,7 @@ class _TypedAttention(nn.Module):
             return F.scaled_dot_product_attention(pad8(q), pad8(k), pad8(v), attn_mask=mask, scale=self.scale)[..., :dv]
 
     def finish(self, x: Feats, o: torch.Tensor, pos: torch.Tensor, gates: torch.Tensor) -> Feats:
-        """o [B, N, H, Dv] (the values and sum_j alpha_ij x_j: the last 1o channel of every head with head_mult, the last 3 columns without) -> the update"""
+        """o [B, N, H, Dv] (the values and sum_j alpha_ij x_j: the last 1o channel of every head with c_head, the last 3 columns without) -> the update"""
         H = self.heads
         parts, i = {}, 0
         for kind in KINDS:

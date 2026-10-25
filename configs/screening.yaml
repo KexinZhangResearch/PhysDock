@@ -3,8 +3,8 @@
 #       features_dir=data/demo/screening/features
 # Output: <output_dir>/<md5(smiles)>/tmp/... and <name>_smi_md5_meta_data.json (SMILES -> folder).
 defaults:
-  - model: released               # model/*.yaml; the structure of the released parameters (the current structure: medium)
-  - model@features: features      # featurisation, see model/features.yaml
+  - model: released               # physdock/model/*.yaml; the structure of the released parameters (the current structure: medium)
+  - features@features             # featurisation, see physdock/features.yaml
   - _self_
 
 task_name: screening
@@ -32,13 +32,15 @@ sampling:
   num_confs: 128
   rho: 1000
 
-features:                       # overrides of model/features.yaml
+features:                       # overrides of physdock/features.yaml
   crop_size: null
   pocket_cutoff: 10.0
   use_pocket: false
   use_key_res: false
 
 hydra:
+  searchpath:                     # model/ and features of PhysDock
+    - file://${oc.env:PHYSDOCK_ROOT}/configs/physdock
   run:
     dir: ${root_dir}/logs/${task_name}/${now:%Y-%m-%d_%H-%M-%S}
   job:

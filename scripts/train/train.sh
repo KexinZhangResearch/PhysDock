@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Demo: quick training test with the toy model (200 steps, wandb offline; config: configs/train.yaml).
+# Demo: quick training test with the toy model (200 steps, wandb offline; config: configs/train_physdock.yaml).
 # Needs the training set: python scripts/download/download_dataset.py
 #   sh scripts/train/train.sh
 #   sh scripts/train/train.sh compile=true                       # extra arguments are Hydra overrides

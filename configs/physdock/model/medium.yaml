@@ -1,11 +1,11 @@
 # The PhysDock model, current structure (train from scratch). The released parameters (data/params/params.pt) have the older structure: use
-# `model=released` for them (configs/model/released.yaml sets every difference listed here back). Other sizes (toy / tiny / small / full) override
+# `model=released` for them (configs/physdock/model/released.yaml sets every difference listed here back). Other sizes (toy / tiny / small / full) override
 # the block counts. Channels, inf / eps and sigma_data come from model/global.yaml (config root `global`).
 defaults:
-  - global@_global_.global
+  - /global@_global_.global
   - _self_
 
-legacy: false                   # true: the structure of the released parameters (configs/model/released.yaml); see PhysDock.models.model.PhysDock
+legacy: false                   # true: the structure of the released parameters (configs/physdock/model/released.yaml); see PhysDock.models.model.PhysDock
 c_z: ${global.c_z}              # input of the distogram head
 sigma_data: ${global.sigma_data}
 num_augmentation_sample: 48     # noisy samples per structure in training

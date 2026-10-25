@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Training of the standard PhysDock (configs/model/medium.yaml: Pairformer 24, atom DiTs 3 + 3, token DiT 12; crop 256 / 2048 atoms, bf16-mixed,
+# Training of the standard PhysDock (configs/physdock/model/medium.yaml: Pairformer 24, atom DiTs 3 + 3, token DiT 12; crop 256 / 2048 atoms, bf16-mixed,
 # torch.compile, no activation checkpointing, Triton kernels; BACKEND=torch for the plain torch ops) on one node, or on several nodes with DDP. Run it on
 # EVERY node. The optimiser (fused AdamW with AlphaFold 3's betas, eps and weight decay), the learning rate (AlphaFold 3's 1.8e-3 at a batch of 256,
 # scaled to the batch of this run by the square-root rule, see configs/trainer/default.yaml), the schedule and the EMA are in configs/trainer/default.yaml;
@@ -11,7 +11,7 @@
 #   # two nodes, one DDP run (NODE_RANK=0 on the node MASTER_ADDR points to)
 #   NNODES=2 NODE_RANK=0 MASTER_ADDR=10.0.0.1 RUN_NAME=standard sh scripts/train/launch.sh
 #   NNODES=2 NODE_RANK=1 MASTER_ADDR=10.0.0.1 RUN_NAME=standard sh scripts/train/launch.sh
-#   # extra arguments are Hydra overrides of configs/train.yaml:  sh scripts/train/launch.sh trainer.max_steps=2000 model=toy
+#   # extra arguments are Hydra overrides of configs/train_physdock.yaml:  sh scripts/train/launch.sh trainer.max_steps=2000 model=toy
 # (scripts/train/launch_nodes.sh starts this on several machines over ssh.)
 #
 # Everything lives in logs/train/$RUN_NAME: checkpoints/ (a checkpoint every 1000 steps, only the newest is kept), wandb/, train_node<rank>.log.
@@ -32,7 +32,7 @@ MASTER_PORT=${MASTER_PORT:-29500}
 MAX_STEPS=${MAX_STEPS:-100000}
 BACKEND=${BACKEND:-triton}                    # triton | torch
 PRECISION=${PRECISION:-bf16-mixed}            # bf16-mixed | 32 (float32 with TF32 matmuls)
-CKPT=${CKPT:-none}                            # activation checkpointing of every stack: none | default (the setting of configs/train.yaml: same values, less memory)
+CKPT=${CKPT:-none}                            # activation checkpointing of every stack: none | default (the setting of configs/train_physdock.yaml: same values, less memory)
 CKPT_ARGS="checkpointing.AtomTransformer=none checkpointing.Triangleformer=none checkpointing.Evoformer=none checkpointing.Pairformer=none checkpointing.DiT=none"
 [ "$CKPT" = default ] && CKPT_ARGS=""
 COMPILE=${COMPILE:-true}

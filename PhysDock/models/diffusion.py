@@ -64,7 +64,7 @@ class SamplerSettings:
 
 class Diffuser:
     """Shared training noising, denoising and sampling; subclasses define the process. All settings come from the
-    ``diffusion`` section of the model config (configs/model/medium.yaml), see build_diffuser."""
+    ``diffusion`` section of the model config (configs/physdock/model/medium.yaml), see build_diffuser."""
 
     def __init__(self, time_sampler: LogNormalTimeSampler, noise_schedule: KarrasNoiseSchedule,
                  sampler: SamplerSettings, trans_scale: float) -> None:

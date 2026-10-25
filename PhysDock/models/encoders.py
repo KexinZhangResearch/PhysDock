@@ -201,7 +201,7 @@ class MSATemplEncoder(nn.Module):
 
     legacy=True is the structure of the released parameters; the current one differs in the atom attention of the encoder (within a conformer, no
     linear_v). outer_product (optional, default off): the single stream writes to the pair stream in every Pairformer block. sigma_data_conformer (optional, default
-    off; configs/model/mini_p2.yaml): the reference conformers without the positions in ref_feat, augmented and scaled per conformer (AtomEmbedder)."""
+    off; configs/physdock/model/mini_p2.yaml): the reference conformers without the positions in ref_feat, augmented and scaled per conformer (AtomEmbedder)."""
 
     def __init__(self, ref_dim: int, target_dim: int, msa_dim: int, c_a: int, c_ap: int, c_s: int, c_m: int, c_z: int,
                  inf: float, eps: float, no_blocks_atom: int, no_blocks_evoformer: int, no_blocks_pairformer: int,

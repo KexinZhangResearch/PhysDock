@@ -1,21 +1,21 @@
-"""The condition embedder of Pomelo: PhysDock's input features -> the conditions of the DiT, once per structure, shared by all noisy samples. No pair representation, no pair
+"""The encoder of Pomelo (ConditionEncoder): PhysDock's input features -> the conditions of the decoder, once per structure, shared by all noisy samples. No pair representation, no pair
 features, no attention: as SimpleFold, everything is per atom and per token.
 
   atoms   scalars  0e = linear(ref_feat without the positions and the RDKit chirality tag);  0o = V_ref * linear(0e), V_ref the signed volume of the first three bonded
                    neighbours (by atom index) in the reference conformer
-          vectors  the reference positions, centred on their conformer and on the bonded-neighbour mean: they enter the vector channels of the atoms in the DiT, rotated
+          vectors  the reference positions, centred on their conformer and on the bonded-neighbour mean: they enter the vector channels of the atoms in the decoder, rotated
                    into the frame of every noisy sample by the proper Kabsch rotation of their conformer (PhysDock.pomelo.primitives.alignment)
   tokens  scalars  0e = linear(target_feat) + linear(key_res_feat) + linear(the flags) + the mean over the atoms of silu(linear(atom 0e))
                    (PhysDock's TokenEmbedder.embed);  0o = linear(the mean over the atoms of the atom 0o)
           vectors  the template positions of the tokens (PhysDock's self-template: the pseudo-beta atom of x_gt, where templ_feat says the template is there; every chain
-                   in a frame of its own, chain_template): they enter the vector channels of the tokens in the DiT, rotated into the frame of every noisy sample by the
+                   in a frame of its own, chain_template): they enter the vector channels of the tokens in the decoder, rotated into the frame of every noisy sample by the
                    Kabsch rotation of their chain
   flags    0 / 1 scalars of where an input is there (ATOM_FLAGS into the atom 0e, TOKEN_FLAGS into the token 0e): an absent vector (no template for a ligand
            token, no x - token centre for a one-atom token, no neighbour vectors / signed volume without bonded neighbours, no next / previous residue at a chain end)
            or scalar (no pocket, no key residues, no template in this structure) is a 0 that the network cannot tell from a measured 0 otherwise
   bond graph  the ligands (every component tokenised per atom): RWSE, the bonds of every edge feature (bond type, order, ring, conjugated, aromatic) into the atom 0e,
-           then a few rounds of messages along the bonds (PhysDock.pomelo.relations)
-  and what the attentions of the DiT need: the boolean key masks of the atoms and of the tokens [N, N] (the padding; the diagonal always kept), the RoPE angles (residue
+           then a few rounds of messages along the bonds (PhysDock.pomelo.primitives.relations)
+  and what the attentions of the decoder need: the boolean key masks of the atoms and of the tokens [N, N] (the padding; the diagonal always kept), the RoPE angles (residue
   index, chain) of the tokens and of the atoms (by their token), the codes of the chain and the entity (the same chain / entity as
   columns of q and k), the pool matrix atoms -> tokens.
 
@@ -27,29 +27,26 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from PhysDock.pomelo.configs import Config
 from PhysDock.pomelo.primitives.attentions import rope_angles
-from PhysDock.pomelo.relations import BondMessagePassing, bond_graph, chain_entity_codes, graph_features, n_graph_features
+from PhysDock.pomelo.primitives.geometry import pad_rows, signed_volume
+from PhysDock.pomelo.primitives.irreps import Mult
+from PhysDock.pomelo.primitives.relations import BondMessagePassing, bond_graph, chain_entity_codes, graph_features, n_graph_features
 from PhysDock.utils.tensor_utils import group_random_augmentation
 
 TEMPL_TRANS = 1.0                       # Angstrom: std of the random translation of every chain of the template (as the reference conformers)
 REF_TRANS = 1.0                         # Angstrom: std of the random translation of every reference conformer
-REF_SCALE = 0.25                        # Angstrom -> units of 4 Angstrom (the unit of the positions of the DiT; the template)
+REF_SCALE = 0.25                        # Angstrom -> units of 4 Angstrom (the unit of the positions of the decoder; the template)
 BOND_CUTOFF = 2.05                      # Angstrom: a covalent bond between heavy atoms in a reference conformer (C-Br 1.94; the shortest 1-3 distance is ~2.2)
-REF_DIM, POS, CHIRALITY = 167, slice(0, 3), slice(158, 161)
+POS, CHIRALITY = slice(0, 3), slice(158, 161)                                                      # the columns of ref_feat
 USED = ["pocket_used", "key_res_used", "template_used"]                                              # of the structure: the input was given at all
 TOKEN_FLAGS = ["is_protein", "is_ligand", "is_pocket", "templ_on", "has_next", "has_prev", "multi_atom_token"] + USED
 ATOM_FLAGS = ["is_protein_atom", "is_ligand_atom", "is_pocket_atom", "templ_on", "multi_atom_token", "has_neighbour", "has_three_neighbours", "multi_atom_conformer"] + USED
 N_ATOM_FLAGS, N_TOKEN_FLAGS = len(ATOM_FLAGS), len(TOKEN_FLAGS)
-ATOM_COLUMNS = [i for i in range(REF_DIM) if not (POS.start <= i < POS.stop or CHIRALITY.start <= i < CHIRALITY.stop)]
 
 
-def masked_group_mean(x: torch.Tensor, group: torch.Tensor, mask: torch.Tensor, n: int) -> torch.Tensor:
-    """x [..., N, 3], group [N], mask [N] -> the mean of the real rows of the group of every row [..., N, 3] (a buffer of n groups: static shapes)"""
-    m = mask.to(x.dtype)
-    s = torch.zeros(*x.shape[:-2], n, 3, dtype=x.dtype, device=x.device).index_add(-2, group, x * m[:, None])
-    c = torch.zeros(n, dtype=x.dtype, device=x.device).index_add(0, group, m)
-    return (s / c.clamp(min=1)[:, None])[..., group, :]
+def atom_columns(ref_dim: int):
+    """the columns of ref_feat used: all but the positions and the RDKit chirality tag"""
+    return [i for i in range(ref_dim) if not (POS.start <= i < POS.stop or CHIRALITY.start <= i < CHIRALITY.stop)]
 
 
 def chain_template(pos: torch.Tensor, chain: torch.Tensor, on: torch.Tensor, trans: float = TEMPL_TRANS) -> torch.Tensor:
@@ -73,32 +70,34 @@ def neighbours(ref_pos: torch.Tensor, conformer: torch.Tensor, atom_mask: torch.
     return top.indices, (top.values > 0).all(1), adj / adj.sum(1, keepdim=True).clamp(min=1)
 
 
-def signed_volume(x: torch.Tensor, idx: torch.Tensor, has3: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    """x [..., Na, 3] -> [..., Na]: u1 . (u2 x u3) of the unit vectors from every atom to its three neighbours idx [Na, 3] (0 where has3 is False): a pseudoscalar in [-1, 1]"""
-    v = x[..., idx.reshape(-1), :].unflatten(-2, idx.shape) - x[..., :, None, :]                      # [..., Na, 3, 3]
-    u = v * torch.rsqrt(v.square().sum(-1, keepdim=True) + eps)
-    vol = (u[..., 0, :] * torch.linalg.cross(u[..., 1, :], u[..., 2, :], dim=-1)).sum(-1)
-    return vol * has3.to(x.dtype)
+class ConditionEncoder(nn.Module):
+    """PhysDock's input features -> the conditions of the decoder (see the module docstring), once per structure.
 
+    Args:
+        c_a, c_s: channels of every kind of the atom / token stream ({"0e", "0o", "1o", "1e"}: the scalar kinds are the conditions here)
+        ref_dim, target_dim, key_res_dim: per-atom reference features, per-token target features, key-residue flags
+        ligand_graph: the bond graph of the ligands as atom features (RWSE, the bonds of every edge feature; PhysDock.pomelo.primitives.relations)
+        rwse_steps: RWSE: the return probabilities after 1 .. rwse_steps steps
+        no_rounds_bond: rounds of the message passing along the bonds (0: none)
+        rope_res, rope_chain: RoPE frequencies of the residue index / of the chain index
+        chain_codes: size of the random orthonormal chain / entity codes (0: none)
+        sigma_data_conformer: Angstrom: the scale of the reference conformers (the unit of the positions of the decoder)
+    """
 
-def pad_rows(x: torch.Tensor, n: int, value=0) -> torch.Tensor:
-    """pad dim 0 to n rows"""
-    return torch.cat([x, x.new_full((n - x.shape[0], *x.shape[1:]), value)]) if n > x.shape[0] else x
-
-
-class ConditionEmbedder(nn.Module):
-    def __init__(self, cfg: Config) -> None:
+    def __init__(self, c_a: Mult, c_s: Mult, ref_dim: int = 167, target_dim: int = 65, key_res_dim: int = 7, ligand_graph: bool = True, rwse_steps: int = 16,
+                 no_rounds_bond: int = 2, rope_res: int = 9, rope_chain: int = 3, chain_codes: int = 16, sigma_data_conformer: float = 4.0) -> None:
         super().__init__()
-        self.cfg = cfg
-        ma, ms = cfg.mult_a, cfg.mult_s
-        self.n_graph = n_graph_features(cfg.rwse_steps) if cfg.ligand_graph else 0
-        self.linear_c = nn.Linear(len(ATOM_COLUMNS) + N_ATOM_FLAGS + self.n_graph, ma["0e"], bias=False)  # ref_feat, the atom flags, the bond graph
-        self.bond_mp = BondMessagePassing(ma["0e"], cfg.bond_mp_rounds) if cfg.ligand_graph and cfg.bond_mp_rounds else None
-        self.linear_v = nn.Linear(ma["0e"], ma["0o"], bias=False)                                     # times V_ref: 0e -> 0o (no bias)
-        self.linear_a = nn.Linear(ma["0e"], ms["0e"])
-        self.linear_ao = nn.Linear(ma["0o"], ms["0o"], bias=False)
-        self.linear_target_feat, self.linear_key_res_feat = nn.Linear(65, ms["0e"], bias=False), nn.Linear(7, ms["0e"], bias=False)
-        self.linear_flags_s = nn.Linear(N_TOKEN_FLAGS, ms["0e"], bias=False)
+        self.atom_columns = atom_columns(ref_dim)
+        self.rwse_steps, self.rope_res, self.rope_chain, self.chain_codes = rwse_steps, rope_res, rope_chain, chain_codes
+        self.sigma_data_conformer = sigma_data_conformer
+        self.n_graph = n_graph_features(rwse_steps) if ligand_graph else 0
+        self.linear_c = nn.Linear(len(self.atom_columns) + N_ATOM_FLAGS + self.n_graph, c_a["0e"], bias=False)   # ref_feat, the atom flags, the bond graph
+        self.bond_mp = BondMessagePassing(c_a["0e"], no_rounds_bond) if ligand_graph and no_rounds_bond else None
+        self.linear_v = nn.Linear(c_a["0e"], c_a["0o"], bias=False)                                   # times V_ref: 0e -> 0o (no bias)
+        self.linear_a = nn.Linear(c_a["0e"], c_s["0e"])
+        self.linear_ao = nn.Linear(c_a["0o"], c_s["0o"], bias=False)
+        self.linear_target_feat, self.linear_key_res_feat = nn.Linear(target_dim, c_s["0e"], bias=False), nn.Linear(key_res_dim, c_s["0e"], bias=False)
+        self.linear_flags_s = nn.Linear(N_TOKEN_FLAGS, c_s["0e"], bias=False)
 
     @staticmethod
     def template(b, tm: torch.Tensor):
@@ -125,6 +124,8 @@ class ConditionEmbedder(nn.Module):
                 torch.cat([tok, used.expand(nt, 3)], -1) * tm[:, None])
 
     def forward(self, b: Dict[str, torch.Tensor]) -> Dict[str, object]:
+        """b: the features of one (padded) structure -> the conditions of the decoder: the atom / token conditions a, s {0e, 0o}, the reference conformers, the
+        template, the bond neighbours, the pool matrix and the static geometry of the atom / token attentions (atom_geo, token_geo)"""
         ref, conf, a2t = b["ref_pos"], b["atom_to_conformer"], b["atom_to_token"]
         dt = ref.dtype
         am, tm = b["atom_mask"].to(dt), b["token_mask"].to(dt)
@@ -136,7 +137,7 @@ class ConditionEmbedder(nn.Module):
             ref_p = group_random_augmentation(ref_p, conf_p, am_p, REF_TRANS)                       # every conformer centred, randomly rotated and shifted on its own (Angstrom)
             idx, has3, nbr_mean = neighbours(ref_p, conf_p, am_p)
             v_ref = signed_volume(ref_p, idx, has3)
-            ref_s = ref_p / self.cfg.sigma_data_conformer * am_p[:, None]                              # units of sigma_data_conformer (4 A: the unit of the DiT)
+            ref_s = ref_p / self.sigma_data_conformer * am_p[:, None]                              # units of sigma_data_conformer (4 A: the unit of the decoder)
             ref_nbr = torch.where(nbr_mean.sum(1, keepdim=True) > 0, ref_s - nbr_mean @ ref_s, torch.zeros_like(ref_s))    # r - mean of the bonded neighbours (frame-free difference)
         onehot = F.one_hot(a2t_p, nt).T.to(dt) * am_p[None]                                            # [Nt, Na]: the real atoms of every token
         pool = onehot / onehot.sum(1, keepdim=True).clamp(min=1)
@@ -145,10 +146,10 @@ class ConditionEmbedder(nn.Module):
         both = (chain[None] == chain[:, None]) & templ_on[None] & templ_on[:, None]
         nxt, prv = ((res[None] - res[:, None] == 1) & both).to(dt), ((res[None] - res[:, None] == -1) & both).to(dt)     # [i, j]: j is the next / previous residue of i
         flags_a, flags_s = self.flags(b, am_p, tm, a2t_p, conf_p, onehot, has3, nbr_mean, templ_on, nxt, prv)
-        atom_in = [pad_rows(b["ref_feat"][:, ATOM_COLUMNS].to(dt), npad), flags_a]
+        atom_in = [pad_rows(b["ref_feat"][:, self.atom_columns].to(dt), npad), flags_a]
         if self.n_graph:                                                                               # the bond graph (per token: a ligand token is one atom)
             adj, edges = bond_graph(b, tm)
-            atom_in.append(graph_features(adj, edges, self.cfg.rwse_steps).to(dt)[a2t_p] * am_p[:, None])
+            atom_in.append(graph_features(adj, edges, self.rwse_steps).to(dt)[a2t_p] * am_p[:, None])
         a0e = self.linear_c(torch.cat(atom_in, -1)) * am_p[:, None]
         if self.bond_mp is not None:                                                                   # messages along the bonds (the tokens in the graph only)
             h = pool @ a0e
@@ -157,9 +158,9 @@ class ConditionEmbedder(nn.Module):
         s0e = (self.linear_target_feat(b["target_feat"].to(dt)) + self.linear_key_res_feat(b["key_res_feat"].to(dt)) + self.linear_flags_s(flags_s)
                + pool @ F.silu(self.linear_a(a0e))) * tm[:, None]
         s0o = self.linear_ao(pool @ a0o)
-        angles = rope_angles(res, chain, self.cfg.rope_res, self.cfg.rope_chain, dt)
+        angles = rope_angles(res, chain, self.rope_res, self.rope_chain, dt)
         eye = torch.eye(nt, dtype=torch.bool, device=tm.device)
-        codes = chain_entity_codes(b, tm, self.cfg.chain_codes).to(dt) if self.cfg.chain_codes else None
+        codes = chain_entity_codes(b, tm, self.chain_codes).to(dt) if self.chain_codes else None
         ids = torch.stack([b["asym_id"], b["entity_id"]], -1).to(torch.int32)                      # [Nt, 2]: the triton attention (same chain / entity in the kernel)
         n_valid_a, n_valid_t = (am_p > 0).sum().to(torch.int32).reshape(1), (tm > 0).sum().to(torch.int32).reshape(1)   # the padding is at the end
         return {"a": {"0e": a0e, "0o": a0o}, "s": {"0e": s0e, "0o": s0o}, "v_ref": v_ref, "idx": idx, "has3": has3, "nbr_mean": nbr_mean, "pool": pool,

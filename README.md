@@ -54,7 +54,7 @@ Changes since the previous release (tag `Pub`, the code that accompanies the man
 | **Triton kernels** | Eight fused kernels cover the attentions, triangle updates, pair biases, feed-forwards and the outer product mean, with a one-line switch (`model.backend=triton`). Up to **3x faster training and inference** on an H20 with less memory. [Details](#triton-kernels-up-to-3x-faster-on-an-nvidia-h20) |
 | **A training stack** | `Pub` shipped a Uni-Core reference template. Now: a PyTorch Lightning pipeline with `torch.compile` region by region, per-stack activation checkpointing, `torchrun` multi-node launch that **restarts after a crash and resumes from the newest complete checkpoint**, a rolling single checkpoint, one wandb run across restarts, and gradient and stream diagnostics. [Details](#training) |
 | **AlphaFold 3 optimiser recipe** | Fused AdamW with AlphaFold 3's betas and epsilon, the learning rate scaled from AlphaFold 3's 1.8e-3 at batch 256 to the batch of the run, 1000-step warm-up, step decay, EMA and global-norm clipping. |
-| **Linear (flow-matching) diffusion** | Besides the EDM variance-exploding diffusion, `configs/model/medium_linear.yaml` trains with the linear interpolation path and velocity target of PhysDock2 (see [Citation](#citation)), which is friendlier to few-step sampling. |
+| **Linear (flow-matching) diffusion** | Besides the EDM variance-exploding diffusion, `configs/physdock/model/medium_linear.yaml` trains with the linear interpolation path and velocity target of PhysDock2 (see [Citation](#citation)), which is friendlier to few-step sampling. |
 | **Correct masks, verified** | The padding of every attention and of every loss term is covered by a whole-model invariance test: the real part of the output, all loss terms and all gradients must not change when the padding is cut away or filled with garbage. The loss was fixed (padding tokens in the distogram, atom self-pairs in smooth lDDT, a clamp that silenced large gradients), as were four gradient pathologies found while training from scratch. |
 | **Cleaner model code** | Residual-form layers, merged Q/K/V/G projections, kernel-level modules with identical torch and Triton paths, a precompute-once layer for all DiT pair biases and AdaLN modulations, one loss module instead of three, and no dead code. |
 | **Organised entry points** | `scripts/` and Hydra `configs/` for system preparation, MSA search, redocking, screening and training (every value overridable as `key=value`); one resumable, checksum-verifying downloader instead of per-dataset shell scripts. |
@@ -277,6 +277,7 @@ sh scripts/train/train.sh                                       # quick test: to
 python scripts/train/train.py                                   # released model size, 1 GPU
 python scripts/train/train.py trainer=ddp                       # all GPUs of the node
 python scripts/train/train.py model=released init_from=data/params/params.pt   # fine-tune the released weights (they need the structure of model/released.yaml)
+python scripts/train/train.py --config-name train_pomelo       # Pomelo (PhysDock/pomelo, in development): the O(3)-equivariant network, configs/pomelo
 ```
 
 The released training set is fetched with `python scripts/download/download_dataset.py` (`data/v1`, about 145 GB).
@@ -357,12 +358,12 @@ scripts/
   prepare/       prepare_system, homo_search
   infer/         infer, redocking, screening, docking.sh
   train/         train.py, launch.sh, launch_nodes.sh, status.sh, health.py, wandb_sync.sh
-configs/         train / infer / redocking / screening, model sizes, trainer, loss, data
+configs/         train_physdock / train_pomelo / infer / redocking / screening; physdock/ and pomelo/ (model sizes, features, data, loss, global); trainer/ (shared)
 tests/           32 tests: padding and mask invariance, gradients, distance decay, resume
 assets/          the figures of this page (paper/: figures of the manuscript)
 ```
 
-Model sizes are `toy`, `tiny`, `small`, `medium`, `full` and `medium_linear` (the linear diffusion above) in `configs/model/`, all in the current structure (sigmoid attention gates, the single stream writing to the pair stream, RMS-normalised decoder inputs, atom attention within a conformer). `released` is the structure of the released parameters (`data/params/params.pt`), which is what inference loads.
+Model sizes are `toy`, `tiny`, `small`, `medium`, `full` and `medium_linear` (the linear diffusion above) in `configs/physdock/model/`, all in the current structure (sigmoid attention gates, the single stream writing to the pair stream, RMS-normalised decoder inputs, atom attention within a conformer). `released` is the structure of the released parameters (`data/params/params.pt`), which is what inference loads.
 
 ```shell
 pytest tests -q          # needs a CUDA GPU, data/demo and data/params for the whole-model tests
@@ -402,7 +403,7 @@ If you use PhysDock, please cite the paper:
 }
 ```
 
-The **linear (flow-matching) diffusion** (`diffusion.type: linear`, `configs/model/medium_linear.yaml`) is the one studied in PhysDock2, which finds that a linear interpolation path with a velocity target is a more discretisation-friendly target and update rule than cosine/EDM-style denoising. If you use it, please also cite (ICML 2026):
+The **linear (flow-matching) diffusion** (`diffusion.type: linear`, `configs/physdock/model/medium_linear.yaml`) is the one studied in PhysDock2, which finds that a linear interpolation path with a velocity target is a more discretisation-friendly target and update rule than cosine/EDM-style denoising. If you use it, please also cite (ICML 2026):
 
 ```bibtex
 @inproceedings{zhang2026subsecond,

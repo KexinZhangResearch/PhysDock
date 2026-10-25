@@ -40,35 +40,28 @@ def _module_of(name: str) -> str:
 class PhysDockLitModule(L.LightningModule):
     """
     Args:
-        model: model config (configs/model/<size>.yaml); with a `pomelo` entry (configs/model/pomelo_mini.yaml) the network is Pomelo (PhysDock.pomelo),
-            the same interface, the rest of the config (sigma_data, diffusion, num_augmentation_sample) used as for PhysDock
-        loss: loss config (configs/model/loss.yaml)
+        model: model config (configs/physdock/model/<size>.yaml, or configs/pomelo/model/<size>.yaml with network "pomelo")
+        loss: loss config (configs/physdock/loss.yaml, configs/pomelo/loss.yaml)
         optim: {lr, betas, eps, weight_decay, scheduler: {warmup_steps, start_decay_after, decay_every, decay_factor}}
         init_from: optional checkpoint to start from (params.pt, Lightning or Uni-Core checkpoint)
         val: {num_samples, steps} of the validation sampling
         grad_stats: "total", "module" or "parameter" (see module docstring)
+        network: "physdock" (PhysDock.models.model.PhysDock) or "pomelo" (PhysDock.pomelo.Pomelo, the same interface)
     """
 
     def __init__(self, model: dict, loss: dict, optim: dict, init_from: str = None, val: dict = None,
-                 grad_stats: str = "parameter") -> None:
+                 grad_stats: str = "parameter", network: str = "physdock") -> None:
         super().__init__()
         if grad_stats not in ("total", "module", "parameter"):
             raise ValueError(f"grad_stats must be total, module or parameter, got {grad_stats!r}")
         self.save_hyperparameters(logger=False)         # the full run config is logged by scripts/train/train.py
-        if model.get("pomelo"):
+        if network == "pomelo":
             from PhysDock.pomelo import Pomelo
             self.model = Pomelo(**model)
-        elif model.get("singletrack_fold"):
-            from PhysDock.singletrack import SingleTrackFold
-            self.model = SingleTrackFold(**model)
-        elif model.get("singletrack_simple"):
-            from PhysDock.singletrack import SingleTrackSimple
-            self.model = SingleTrackSimple(**model)
-        elif model.get("singletrack"):
-            from PhysDock.singletrack import SingleTrack
-            self.model = SingleTrack(**model)
-        else:
+        elif network == "physdock":
             self.model = PhysDock(**model)
+        else:
+            raise ValueError(f"network must be physdock or pomelo, got {network!r}")
         if init_from:
             self.model.load_state_dict(load_checkpoint_state_dict(init_from, mmap=False))
         self.loss_fn = PhysDockLoss(**loss)

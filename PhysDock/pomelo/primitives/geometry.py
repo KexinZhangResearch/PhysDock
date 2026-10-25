@@ -136,3 +136,25 @@ def check_equivariance(fn: Callable, in_kinds: Sequence[str], shape=(4, 5), chan
 def all_kind_pairs(vector_only: bool = True):
     kinds = VECTOR_KINDS if vector_only else KINDS
     return list(itertools.product(kinds, kinds))
+
+
+# ------------------------------------------------------------------------------------------------------------------------------- the geometry of a structure
+def signed_volume(x: torch.Tensor, idx: torch.Tensor, has3: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """x [..., Na, 3] -> [..., Na]: u1 . (u2 x u3) of the unit vectors from every atom to its three neighbours idx [Na, 3] (0 where has3 is False): a pseudoscalar in [-1, 1]"""
+    v = x[..., idx.reshape(-1), :].unflatten(-2, idx.shape) - x[..., :, None, :]                      # [..., Na, 3, 3]
+    u = v * torch.rsqrt(v.square().sum(-1, keepdim=True) + eps)
+    vol = (u[..., 0, :] * torch.linalg.cross(u[..., 1, :], u[..., 2, :], dim=-1)).sum(-1)
+    return vol * has3.to(x.dtype)
+
+
+def masked_group_mean(x: torch.Tensor, group: torch.Tensor, mask: torch.Tensor, n: int) -> torch.Tensor:
+    """x [..., N, 3], group [N], mask [N] -> the mean of the real rows of the group of every row [..., N, 3] (a buffer of n groups: static shapes)"""
+    m = mask.to(x.dtype)
+    s = torch.zeros(*x.shape[:-2], n, 3, dtype=x.dtype, device=x.device).index_add(-2, group, x * m[:, None])
+    c = torch.zeros(n, dtype=x.dtype, device=x.device).index_add(0, group, m)
+    return (s / c.clamp(min=1)[:, None])[..., group, :]
+
+
+def pad_rows(x: torch.Tensor, n: int, value=0) -> torch.Tensor:
+    """pad dim 0 to n rows"""
+    return torch.cat([x, x.new_full((n - x.shape[0], *x.shape[1:]), value)]) if n > x.shape[0] else x
