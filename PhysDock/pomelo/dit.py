@@ -173,7 +173,21 @@ class PomeloDiT(nn.Module):
     def forward(self, batch, x_in: torch.Tensor, t_in: torch.Tensor, c: Dict[str, object]) -> torch.Tensor:
         """x_in [B, Na, 3]: the preconditioned noisy coordinates (normalised, times c_in), t_in [B]: the noise conditioning -> the raw output F [B, Na, 3] (a polar vector per
         atom; 0 at the padding)"""
-        b, na = x_in.shape[:2]
+        a, pos, centre_t, t, templ = self.inputs(x_in, t_in, c)
+        for blk in self.atom_enc:
+            a = blk(a, pos, t, c["atom_geo"])
+        s = self.to_tokens(a, templ, c)
+        for blk in self.token_blocks:
+            s = blk(s, centre_t, t, c["token_geo"])
+        a = self.to_atoms(a, s, c)
+        for blk in self.atom_dec:
+            a = blk(a, pos, t, c["atom_geo"])
+        return self.heads(a, s, c, x_in.shape[1])
+
+    # the parts between the blocks (separate methods: compiled as regions of their own while training, Pomelo.prepare_training)
+    def inputs(self, x_in: torch.Tensor, t_in: torch.Tensor, c: Dict[str, object]):
+        """-> the atom stream a, the positions of the atoms pos [B, Na, 3] and of the tokens centre_t [B, Nt, 3], the time embedding t, the template inputs"""
+        b = x_in.shape[0]
         am = c["atom_mask"].to(x_in.dtype)
         t = self.time(t_in)
         with torch.autocast(x_in.device.type, enabled=False):                                  # the geometry of the inputs in float32 (Kabsch: an SVD), under any autocast
@@ -183,15 +197,17 @@ class PomeloDiT(nn.Module):
             centre_t = torch.einsum("ta,bac->btc", c["pool"], pos)
             templ = self.template_features(centre_t, c)
         a = add(self.noisy_in(noisy), broadcast(add(self.cond_a(c["a"]), {k: v[c["atom_to_token"]] for k, v in self.cond_a_token(c["s"]).items()}), b))
-        for blk in self.atom_enc:
-            a = blk(a, pos, t, c["atom_geo"])
+        return a, pos, centre_t, t, templ
+
+    def to_tokens(self, a: Feats, templ: Feats, c: Dict[str, object]) -> Feats:
         h = self.pool_lin(self.pool_norm(a))
         s = pool_tokens(c["pool"], {**h, "0e": F.silu(h["0e"])})
-        s = add(add(s, broadcast(self.cond_s(c["s"]), b)), self.templ_in(templ))
-        for blk in self.token_blocks:
-            s = blk(s, centre_t, t, c["token_geo"])
-        a = add(a, {k: v[:, c["atom_to_token"]] for k, v in self.unpool(s).items()})
-        for blk in self.atom_dec:
-            a = blk(a, pos, t, c["atom_geo"])
+        return add(add(s, broadcast(self.cond_s(c["s"]), a["0e"].shape[0])), self.templ_in(templ))
+
+    def to_atoms(self, a: Feats, s: Feats, c: Dict[str, object]) -> Feats:
+        return add(a, {k: v[:, c["atom_to_token"]] for k, v in self.unpool(s).items()})
+
+    def heads(self, a: Feats, s: Feats, c: Dict[str, object], na: int) -> torch.Tensor:
+        am = c["atom_mask"].to(a["0e"].dtype)
         out = self.head_atom(self.head_product(a))["1o"][..., 0] + self.head_token({"1o": s["1o"]})["1o"][..., 0][:, c["atom_to_token"]]
         return (out * am[None, :, None])[:, :na]

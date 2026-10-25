@@ -89,6 +89,7 @@ class TypedLinear(nn.Module):
         return out
 
 
+MERGE = True                # linear_many: one matrix product per kind for all the layers (False: every layer on its own)
 ALIGN = 0                   # linear_many: output widths padded to a multiple of this with zero rows (0: off; 16 measured 2% slower at mini_aligned)
 
 
@@ -96,6 +97,8 @@ def linear_many(x: Feats, layers) -> list:
     """the outputs of several linear maps of the same input, [layer(x) for layer in layers], with one matrix product per kind: the weights of the layers that read a
     kind concatenated (the input read once, one wider GEMM instead of several). layers: TypedLinear, or nn.Linear (a map of the "0e" channels). The biases are added
     as the layers add them (after the product: the dtypes of the outputs are those of the separate layers)."""
+    if not MERGE:                                                          # the layers apart (measured faster under torch.compile: no concatenation of the gradients)
+        return [l(x) if isinstance(l, TypedLinear) else {"0e": l(x["0e"])} for l in layers]
     outs = [{} for _ in layers]
     weights = [l.weight if isinstance(l, TypedLinear) else {"0e": l.weight} for l in layers]
     for k in G.KINDS:

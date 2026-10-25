@@ -89,3 +89,9 @@ class Pomelo(nn.Module):
             emb = self.diffusion_conditioning
             eager, compiled = emb.forward, torch.compile(emb.forward, dynamic=False)
             emb.forward = lambda b: compiled(b) if torch.is_grad_enabled() else eager(b)
+            # the parts of the DiT between the blocks (the input geometry, pool / unpool, the heads), compiled as regions of their own
+            dit = self.dit
+            for name in ("inputs", "to_tokens", "to_atoms", "heads") if hasattr(dit, "to_tokens") else ():
+                eager_m = getattr(dit, name)
+                compiled_m = torch.compile(eager_m, dynamic=False)
+                setattr(dit, name, (lambda e, cm: (lambda *a: cm(*a) if torch.is_grad_enabled() else e(*a)))(eager_m, compiled_m))
