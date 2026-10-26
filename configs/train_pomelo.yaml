@@ -23,6 +23,7 @@ ckpt_path: auto                   # resume this Lightning checkpoint (weights, o
                                   # ${output_dir}/checkpoints (none: start from scratch); null: always start from scratch
 compile: false                    # torch.compile every DiT block, the condition encoder and the parts of the decoder between the blocks (Pomelo.prepare_training)
 checkpoint_blocks: false          # activation checkpointing of every DiT block (less memory, one more forward)
+cuda_graphs: true                 # with compile: the compiled regions as CUDA graphs (one launch each instead of hundreds of small kernels; r6121 208 -> 188 ms)
 matmul_precision: auto          # float32 matmuls: auto = TF32 if the GPU supports it; highest = full float32
 progress_refresh: 20            # steps between updates of the progress bar (in a log file: one line per update)
 text_log_every: 100             # steps between the text lines of the losses (means of x_mse, smooth lDDT, gradient norm, s / step); 0: none

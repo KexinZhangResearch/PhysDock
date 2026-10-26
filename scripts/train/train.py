@@ -77,7 +77,7 @@ def main(cfg: DictConfig) -> None:
     if cfg.network == "pomelo":                                  # its own blocks (no Stack), compiled per block
         if cfg.trainer.precision in ("16-mixed", "bf16-mixed") and module.model.kernel_backend != "triton":
             module.model.set_attention_backend("efficient", "efficient")      # half precision: the memory-efficient SDPA kernel (no [N, N] logits)
-        module.model.prepare_training(compile=cfg.compile, checkpoint_blocks=cfg.checkpoint_blocks)
+        module.model.prepare_training(compile=cfg.compile, checkpoint_blocks=cfg.checkpoint_blocks, cuda_graphs=cfg.get("cuda_graphs", False))
         if cfg.compile:
             _compile_method(module.loss_fn, "terms")
     else:

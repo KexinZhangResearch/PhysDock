@@ -82,6 +82,8 @@ class PhysDockLitModule(L.LightningModule):
 
     # ------------------------------------------------------------------ training
     def training_step(self, batch, batch_idx):
+        if getattr(self.model, "cuda_graphs", False):                # the compiled regions are CUDA graphs: a new step (their outputs of the last one may be reused)
+            torch.compiler.cudagraph_mark_step_begin()
         outputs = self.model(batch)
         loss, logs = self.loss_fn(outputs, batch)
         self.log("train/loss", logs.pop("loss"), prog_bar=True, batch_size=1)

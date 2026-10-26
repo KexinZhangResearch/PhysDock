@@ -13,12 +13,12 @@ import torch.nn.functional as F
 
 from PhysDock.pomelo.primitives import geometry as G
 from PhysDock.pomelo.primitives.attentions import GlobalAttention
-from PhysDock.pomelo.primitives.irreps import Feats, GeometricProduct, Mult, TypedLinear, TypedNorm, add, linear_many
+from PhysDock.pomelo.primitives.irreps import Feats, GeometricProduct, Mult, TypedLinear, TypedNorm, add
 
 W0, W_MAX_LOG = 0.05, math.log(40.0)   # the distance weight at the start, its largest value W0 * 40 = 2 (a logit of -2 at 1 unit, 4 Angstrom)
 
 
-MERGE_W13 = False           # w1 and w3 of the 0e channels as one matrix product: off, 5 ms faster per step apart (the merged backward concatenates the gradients)
+HIDDEN_PAD = 16             # the hidden widths of TypedTransition padded to a multiple of this in the matrix products (the parameters keep their widths)
 
 
 class TypedTransition(nn.Module):
@@ -50,16 +50,18 @@ class TypedTransition(nn.Module):
             from PhysDock.pomelo.kernels.transition import typed_transition
             kinds = list(self.hidden)
             return typed_transition(x, kinds, dict(self.w1.weight.items()), self.w3.weight, [self.hidden[k] for k in kinds], dict(self.w2.weight.items()))
-        if MERGE_W13:
-            u, b = linear_many(x, [self.w1, self.w3])                                  # w3 reads the 0e channels: in the matrix product of w1's
-            b = b["0e"]
-        else:
-            u, b = self.w1(x), self.w3(x["0e"])
-        b = b.split(list(self.hidden.values()), dim=-1)
+        # the hidden widths padded to multiples of HIDDEN_PAD with zero rows of w1 / w3 and zero columns of w2: the same function and gradients (the padded hidden
+        # units are 0, their weights get 0), 16-byte aligned matrix products (round(8 / 3 C) = 341: 2x slower in cuBLAS than 352)
+        pad = {k: -h % HIDDEN_PAD for k, h in self.hidden.items()}
+        w1 = {k: F.pad(w, (0, 0, 0, pad[k])) for k, w in self.w1.weight.items()}
+        w3 = torch.cat([F.pad(w, (0, 0, 0, pad[k])) for k, w in zip(self.hidden, self.w3.weight.split(list(self.hidden.values()), 0))], 0)
+        w2 = {k: F.pad(w, (0, pad[k])) for k, w in self.w2.weight.items()}
+        b = F.linear(x["0e"], w3).split([h + pad[k] for k, h in self.hidden.items()], dim=-1)
         h = {}
-        for (k, _), bk in zip(self.hidden.items(), b):
-            h[k] = F.silu(u[k]) * bk if k == "0e" else G.scale(u[k], k, F.silu(bk), "0e")[0]
-        return self.w2(h)
+        for k, bk in zip(self.hidden, b):
+            u = F.linear(x[k], w1[k])
+            h[k] = F.silu(u) * bk if k == "0e" else G.scale(u, k, F.silu(bk), "0e")[0]
+        return {k: F.linear(h[k], w2[k]) for k in self.w2.weight}
 
 
 class TypedDiTBlock(nn.Module):

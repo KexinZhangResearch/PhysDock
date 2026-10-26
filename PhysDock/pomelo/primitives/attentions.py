@@ -200,7 +200,7 @@ class GlobalAttention(_TypedAttention):
             q, k, v = qkv_pack(qkv, pos, geo["angles"], self.q_norm, self.k_norm, self.heads, self.hmult)
             codes = self.code_weight is not None
             o = pomelo_attention(q, k, v, geo["n_valid"], self.scale, pos, w, geo["ids"] if codes else None, self.code_weight if codes else None)
-            return self.out(out_unpack(o, torch.sigmoid(g["0e"]), pos, self.heads, self.hmult, self.direction_length))
+            return self.out(out_unpack(o, g["0e"], pos, self.heads, self.hmult, self.direction_length))
         if self.backend == "triton":
             from PhysDock.pomelo.kernels import pomelo_attention
             q, k, v, gates = self.heads_qkv(x, geo["angles"], pos)

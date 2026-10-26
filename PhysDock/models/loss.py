@@ -104,10 +104,11 @@ class PhysDockLoss(nn.Module):
         max_clamp_distance: smooth lDDT pair cutoff (Angstrom)
         distogram: {min_bin, max_bin, no_bins}
         align_grad: the gradient through the superposition of the aligned MSE terms (False: detached, as AF3)
+        lddt_backend: "torch" or "triton" (PhysDock.pomelo.kernels.lddt: the same terms without the [S, N, N] tensors; configs/pomelo/loss.yaml)
     """
 
     def __init__(self, sigma_data: float, weights, alpha_ligand: float, ligand_align_weight: float,
-                 max_clamp_distance: float, distogram, align_grad: bool = True) -> None:
+                 max_clamp_distance: float, distogram, align_grad: bool = True, lddt_backend: str = "torch") -> None:
         super().__init__()
         self.sigma_data = sigma_data
         self.weights = dict(weights)
@@ -116,6 +117,9 @@ class PhysDockLoss(nn.Module):
         self.max_clamp_distance = max_clamp_distance
         self.distogram = dict(distogram)
         self.align_grad = align_grad
+        if lddt_backend not in ("torch", "triton"):
+            raise ValueError(f"lddt_backend must be torch or triton, got {lddt_backend!r}")
+        self.lddt_backend = lddt_backend
 
     def forward(self, outputs, batch):
         """
@@ -156,7 +160,10 @@ class PhysDockLoss(nn.Module):
                 align = atom_mask / self.ligand_align_weight + is_lig * self.ligand_align_weight
                 terms["ligand_mse"] = (aligned_mse(x, x_gt, align, is_lig, self.align_grad) * w_t).mean()
             if self.weights.get("smooth_lddt") or self.weights.get("within_smooth_lddt"):
-                terms["smooth_lddt"], terms["within_smooth_lddt"] = smooth_lddt(
+                lddt = smooth_lddt
+                if self.lddt_backend == "triton" and x.is_cuda:
+                    from PhysDock.pomelo.kernels.lddt import smooth_lddt as lddt
+                terms["smooth_lddt"], terms["within_smooth_lddt"] = lddt(
                     x * self.sigma_data, x_gt * self.sigma_data, atom_mask, batch["atom_to_conformer"], self.max_clamp_distance)
             if self.weights.get("distogram"):
                 terms["distogram"] = distogram_loss(outputs["p_distogram"], x_gt * self.sigma_data, batch["token_mask"],

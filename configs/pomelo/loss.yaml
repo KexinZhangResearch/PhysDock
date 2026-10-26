@@ -14,3 +14,4 @@ distogram:
   min_bin: 3.25
   max_bin: 50.75
   no_bins: ${global.distogram_bins}
+lddt_backend: triton            # smooth lDDT by the Triton kernels of PhysDock.pomelo.kernels.lddt (the same terms; 7.8 -> 2.4 ms per step)

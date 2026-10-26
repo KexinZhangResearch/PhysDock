@@ -32,6 +32,7 @@ from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
+import torch.nn.functional as F
 
 LOG2E = 1.4426950408889634
 MODES = {"tf32x3": 0, "tf32": 1, "bf16": 2, "fp16": 3}
@@ -88,38 +89,98 @@ def _store_rows(base, offs, stride, row_mask, x, D: tl.constexpr, START: tl.cons
 
 
 @triton.jit
-def _bias(s, offs_m, offs_n, m_in, n_in, POS, spb, b64, IDS, N, w, cwa, cwe, DIST: tl.constexpr, CODES: tl.constexpr):
-    """s [BM, BN] (log2 units) + the distance and the chain / entity terms (w, cwa, cwe already in log2 units); also returns |p_i - p_j|^2 and the two indicators
-    (for the gradients of the weights)"""
-    d2 = s * 0.0
-    sa = s * 0.0
-    se = s * 0.0
+def _side(POS, IDS, spb, b64, offs, msk, N, w, DIST: tl.constexpr, CODES: tl.constexpr):
+    """the per-row quantities of one side of a tile (0 / -1 outside msk): the positions x, y, z, n = -w |p|^2 (w in log2 units), the chain and entity ids, and
+    whether the chain and the entity are the same over the real rows of the side (most tiles: the atoms and tokens of a chain are contiguous)"""
+    zero = offs.to(tl.float32) * 0.0
+    x, y, z, n = zero, zero, zero, zero
     if DIST:
-        pq, pk = POS + b64 * spb + offs_m, POS + b64 * spb + offs_n
-        e = tl.load(pq, mask=m_in, other=0.0)[:, None] - tl.load(pk, mask=n_in, other=0.0)[None, :]
-        d2 = e * e
-        e = tl.load(pq + N, mask=m_in, other=0.0)[:, None] - tl.load(pk + N, mask=n_in, other=0.0)[None, :]
-        d2 += e * e
-        e = tl.load(pq + 2 * N, mask=m_in, other=0.0)[:, None] - tl.load(pk + 2 * N, mask=n_in, other=0.0)[None, :]
-        d2 += e * e
-        s = s - w * d2
+        pb = POS + b64 * spb + offs
+        x = tl.load(pb, mask=msk, other=0.0)
+        y = tl.load(pb + N, mask=msk, other=0.0)
+        z = tl.load(pb + 2 * N, mask=msk, other=0.0)
+        n = -w * (x * x + y * y + z * z)
+    c = offs * 0
+    e = c
+    uni = tl.sum(c, 0) == 0
     if CODES:
-        ca_q = tl.load(IDS + offs_m, mask=m_in, other=-1)
-        ca_k = tl.load(IDS + offs_n, mask=n_in, other=-2)
-        ce_q = tl.load(IDS + N + offs_m, mask=m_in, other=-1)
-        ce_k = tl.load(IDS + N + offs_n, mask=n_in, other=-2)
-        sa = (ca_q[:, None] == ca_k[None, :]).to(tl.float32)
-        se = (ce_q[:, None] == ce_k[None, :]).to(tl.float32)
-        s = s + cwa * sa + cwe * se
-    return s, d2, sa, se
+        c = tl.load(IDS + offs, mask=msk, other=-1)
+        e = tl.load(IDS + N + offs, mask=msk, other=-1)
+        big = 2147483647
+        uni = (tl.min(tl.where(msk, c, big), 0) >= tl.max(tl.where(msk, c, -big), 0)) & (tl.min(tl.where(msk, e, big), 0) >= tl.max(tl.where(msk, e, -big), 0))
+    return x, y, z, n, c, e, uni
+
+
+@triton.jit
+def _first(c, msk):
+    """the id of the first real row (any value if there is none)"""
+    return tl.max(tl.where(msk, c, -2147483647), 0)
+
+
+@triton.jit
+def _dist(ax, ay, az, bx, by, bz, n, KEY_ROWS: tl.constexpr):
+    """t[r, c] = 2 w p_r . p_c - w |p_key|^2 (a: 2 w p of the rows, b: p of the columns, n: -w |p|^2 of the key side): the distance term -w |p_r - p_c|^2 of the
+    logits up to -w |p_query|^2, a constant of the query that the softmax drops (the probabilities and every gradient are those of the full term)"""
+    nn = n[:, None] if KEY_ROWS else n[None, :]
+    return nn + ax[:, None] * bx[None, :] + ay[:, None] * by[None, :] + az[:, None] * bz[None, :]
+
+
+@triton.jit
+def _codes(s, cr, er, ur, mr, cc, ec, uc, mc, cwa, cwe):
+    """s + cwa [same chain] + cwe [same entity]: one number for the tile when the chain and the entity are the same over the real rows and over the real columns,
+    else per element"""
+    if ur & uc:
+        same_c = _first(cr, mr) == _first(cc, mc)
+        same_e = _first(er, mr) == _first(ec, mc)
+        s = s + (tl.where(same_c, cwa, 0.0) + tl.where(same_e, cwe, 0.0))
+    else:
+        s = s + tl.where(cr[:, None] == cc[None, :], cwa, 0.0) + tl.where(er[:, None] == ec[None, :], cwe, 0.0)
+    return s
 
 
 # ------------------------------------------------------------------------------------------------------------------------------------------- forward
 @triton.jit
-def _fwd(Q, K, V, POS, W, IDS, CW, NV, O, LSE, qk_scale, H, N, spb,
+def _fwd_step(start_n, q_a, q_b, kb, vb, skn, svn, nv, m_i, l_i, acc_a, acc_b, qk_scale, qx, qy, qz, qc, qe, POS, IDS, spb, b64, N, w, cwa, cwe, bias,
+              DQK: tl.constexpr, QA: tl.constexpr, QB: tl.constexpr, DV: tl.constexpr, VA: tl.constexpr, VB: tl.constexpr, DIST: tl.constexpr,
+              CODES_ELEM: tl.constexpr, MODE: tl.constexpr, BLOCK_N: tl.constexpr, CODES_TILE: tl.constexpr = False, qu=False, m_in=None):
+    """one key tile of the online softmax. The chain / entity term: per element (CODES_ELEM), the number `bias` for the whole tile (a uniform pair of tiles; 0
+    without the term), or (CODES_TILE) decided in the tile (_codes: a branch)"""
+    offs_n = start_n + tl.arange(0, BLOCK_N)
+    n_in = offs_n < nv
+    s = _dot(q_a, _load_cols(kb, offs_n, skn, n_in, DQK, 0, QA), MODE)
+    if QB > 0:
+        s += _dot(q_b, _load_cols(kb, offs_n, skn, n_in, DQK, QA, QB), MODE)
+    s = s * qk_scale
+    kx, ky, kz, kn, kc, ke, ku = _side(POS, IDS, spb, b64, offs_n, n_in, N, w, DIST, CODES_ELEM or CODES_TILE)
+    if DIST:
+        s += _dist(qx, qy, qz, kx, ky, kz, kn, False)
+    if CODES_TILE:
+        s = _codes(s, qc, qe, qu, m_in, kc, ke, ku, n_in, cwa, cwe)
+    elif CODES_ELEM:
+        s = s + tl.where(qc[:, None] == kc[None, :], cwa, 0.0) + tl.where(qe[:, None] == ke[None, :], cwe, 0.0)
+    else:
+        s = s + bias
+    s = tl.where(n_in[None, :], s, -float("inf"))
+    m_new = tl.maximum(m_i, tl.max(s, 1))
+    alpha = tl.math.exp2(m_i - m_new)
+    p = tl.math.exp2(s - m_new[:, None])
+    l_i = l_i * alpha + tl.sum(p, 1)
+    v_a = _load_rows(vb, offs_n, svn, n_in, DV, 0, VA)
+    acc_a = acc_a * alpha[:, None] + _dot(p.to(v_a.dtype), v_a, MODE)
+    if VB > 0:
+        v_b = _load_rows(vb, offs_n, svn, n_in, DV, VA, VB)
+        acc_b = acc_b * alpha[:, None] + _dot(p.to(v_b.dtype), v_b, MODE)
+    return m_new, l_i, acc_a, acc_b
+
+
+@triton.jit
+def _fwd(Q, K, V, POS, W, IDS, CW, NV, TILES, O, LSE, qk_scale, H, N, spb,
          sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sob, soh, son,
          DQK: tl.constexpr, QA: tl.constexpr, QB: tl.constexpr, DV: tl.constexpr, VA: tl.constexpr, VB: tl.constexpr,
-         DIST: tl.constexpr, CODES: tl.constexpr, MODE: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+         DIST: tl.constexpr, CODES: tl.constexpr, MODE: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, ORDERED: tl.constexpr):
+    """ORDERED: TILES (CODES; _tile_order): the key tiles in the order uniform (one chain and one entity over their real rows) first, then the others; the number of
+    uniform tiles and of all tiles with real rows; the chain and entity of every tile. A uniform query tile adds one number per uniform key tile (the online
+    softmax does not depend on the order of the key tiles): two loops without a branch inside (a branch in the loop stops the software pipelining)"""
     pid_m, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // H, bh % H
     b64, h64 = b.to(tl.int64), h.to(tl.int64)
@@ -128,6 +189,7 @@ def _fwd(Q, K, V, POS, W, IDS, CW, NV, O, LSE, qk_scale, H, N, spb,
     m_in = offs_m < nv
     qb, kb, vb = Q + b64 * sqb + h64 * sqh, K + b64 * skb + h64 * skh, V + b64 * svb + h64 * svh
     q_a = _load_rows(qb, offs_m, sqn, m_in, DQK, 0, QA)
+    q_b = q_a
     if QB > 0:
         q_b = _load_rows(qb, offs_m, sqn, m_in, DQK, QA, QB)
     w = 0.0
@@ -138,30 +200,34 @@ def _fwd(Q, K, V, POS, W, IDS, CW, NV, O, LSE, qk_scale, H, N, spb,
     if CODES:
         cwa = tl.load(CW + 2 * h64) * 1.4426950408889634
         cwe = tl.load(CW + 2 * h64 + 1) * 1.4426950408889634
+    qx, qy, qz, _, qc, qe, qu = _side(POS, IDS, spb, b64, offs_m, m_in, N, w, DIST, CODES)        # the query side, once
+    qx, qy, qz = 2 * w * qx, 2 * w * qy, 2 * w * qz
     m_i = tl.full([BLOCK_M], -float("inf"), tl.float32)
     l_i = tl.zeros([BLOCK_M], tl.float32)
     acc_a = tl.zeros([BLOCK_M, VA], tl.float32)
+    acc_b = acc_a
     if VB > 0:
         acc_b = tl.zeros([BLOCK_M, VB], tl.float32)
-    hi = tl.where(pid_m * BLOCK_M < nv, nv, 0)                                     # a query tile of padding attends to nothing
-    for start_n in tl.range(0, hi, BLOCK_N):
-        offs_n = start_n + tl.arange(0, BLOCK_N)
-        n_in = offs_n < nv
-        s = _dot(q_a, _load_cols(kb, offs_n, skn, n_in, DQK, 0, QA), MODE)
-        if QB > 0:
-            s += _dot(q_b, _load_cols(kb, offs_n, skn, n_in, DQK, QA, QB), MODE)
-        s, d2, sa, se = _bias(s * qk_scale, offs_m, offs_n, m_in, n_in, POS, spb, b64, IDS, N, w, cwa, cwe, DIST, CODES)
-        s = tl.where(n_in[None, :], s, -float("inf"))
-        m_new = tl.maximum(m_i, tl.max(s, 1))
-        alpha = tl.math.exp2(m_i - m_new)
-        p = tl.math.exp2(s - m_new[:, None])
-        l_i = l_i * alpha + tl.sum(p, 1)
-        v_a = _load_rows(vb, offs_n, svn, n_in, DV, 0, VA)
-        acc_a = acc_a * alpha[:, None] + _dot(p.to(v_a.dtype), v_a, MODE)
-        if VB > 0:
-            v_b = _load_rows(vb, offs_n, svn, n_in, DV, VA, VB)
-            acc_b = acc_b * alpha[:, None] + _dot(p.to(v_b.dtype), v_b, MODE)
-        m_i = m_new
+    live = pid_m * BLOCK_M < nv                                                     # a query tile of padding attends to nothing
+    if CODES and ORDERED:
+        n_uni = tl.where(live & qu, tl.load(TILES), 0)
+        n_all = tl.where(live, tl.load(TILES + 1), 0)
+        order, tchain, tent = TILES + 2, TILES + 2 + N, TILES + 2 + 2 * N
+        qc0, qe0 = _first(qc, m_in), _first(qe, m_in)
+        for it in tl.range(0, n_uni):
+            kt = tl.load(order + it)
+            bias = tl.where(tl.load(tchain + kt) == qc0, cwa, 0.0) + tl.where(tl.load(tent + kt) == qe0, cwe, 0.0)
+            m_i, l_i, acc_a, acc_b = _fwd_step(kt * BLOCK_N, q_a, q_b, kb, vb, skn, svn, nv, m_i, l_i, acc_a, acc_b, qk_scale, qx, qy, qz, qc, qe, POS, IDS, spb,
+                                               b64, N, w, cwa, cwe, bias, DQK, QA, QB, DV, VA, VB, DIST, False, MODE, BLOCK_N)
+        for it in tl.range(n_uni, n_all):
+            kt = tl.load(order + it)
+            m_i, l_i, acc_a, acc_b = _fwd_step(kt * BLOCK_N, q_a, q_b, kb, vb, skn, svn, nv, m_i, l_i, acc_a, acc_b, qk_scale, qx, qy, qz, qc, qe, POS, IDS, spb,
+                                               b64, N, w, cwa, cwe, 0.0, DQK, QA, QB, DV, VA, VB, DIST, True, MODE, BLOCK_N)
+    else:
+        hi = tl.where(live, nv, 0)
+        for start_n in tl.range(0, hi, BLOCK_N):
+            m_i, l_i, acc_a, acc_b = _fwd_step(start_n, q_a, q_b, kb, vb, skn, svn, nv, m_i, l_i, acc_a, acc_b, qk_scale, qx, qy, qz, qc, qe, POS, IDS, spb,
+                                               b64, N, w, cwa, cwe, 0.0, DQK, QA, QB, DV, VA, VB, DIST, False, MODE, BLOCK_N, CODES, qu, m_in)
     live = m_in & (l_i > 0.0)
     inv = tl.where(live, 1.0 / tl.where(live, l_i, 1.0), 0.0)
     ob = O + b64 * sob + h64 * soh
@@ -174,28 +240,115 @@ def _fwd(Q, K, V, POS, W, IDS, CW, NV, O, LSE, qk_scale, H, N, spb,
 
 # ------------------------------------------------------------------------------------------------------------------------------------------- backward
 @triton.jit
-def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DK, DV_, DW, DCW, DQ32, qk_scale, scale, H, N, spb,
+def _bwd_delta(O, DO, DELTA, R, DV: tl.constexpr, PD: tl.constexpr, BLOCK: tl.constexpr):
+    """delta = rowsum(o * do) in float32 over the rows of o, do [R, DV] (contiguous): one pass, the inputs read once in their dtype"""
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    cols = tl.arange(0, PD)
+    m = (rows < R)[:, None] & (cols < DV)[None, :]
+    off = rows.to(tl.int64)[:, None] * DV + cols[None, :]
+    o = tl.load(O + off, mask=m, other=0.0).to(tl.float32)
+    do = tl.load(DO + off, mask=m, other=0.0).to(tl.float32)
+    tl.store(DELTA + rows, tl.sum(o * do, 1), mask=rows < R)
+
+
+@triton.jit
+def _bwd_step(start_m, k_a, k_b, v_a, v_b, dk_a, dk_b, dv_a, dv_b, gw, ga, ge, qb, dob, sqn, sdon, nv, n_in, LSE, DELTA, DQ32, bh64, qk_scale, scale,
+              kx, ky, kz, kn, kc, ke, POS, IDS, spb, b64, N, w, inv_w, cwa, cwe, same_c, same_e,
+              DQK: tl.constexpr, QA: tl.constexpr, QB: tl.constexpr, DV: tl.constexpr, VA: tl.constexpr, VB: tl.constexpr, DIST: tl.constexpr,
+              CODES: tl.constexpr, CODES_ELEM: tl.constexpr, GRAD_W: tl.constexpr, GRAD_CW: tl.constexpr, MODE: tl.constexpr, BLOCK_M: tl.constexpr,
+              FUSED_DQ: tl.constexpr, CODES_TILE: tl.constexpr = False, ku=False):
+    """one query tile of the backward of a key tile (scores in the [key, query] orientation). The chain / entity term: per element (CODES_ELEM) or, for a uniform
+    pair of tiles, the indicators same_c, same_e (0 / 1) for the whole tile"""
+    offs_m = start_m + tl.arange(0, BLOCK_M)
+    m_in = offs_m < nv
+    qt_a = _load_cols(qb, offs_m, sqn, m_in, DQK, 0, QA)                          # [QA, BM]
+    st = _dot(k_a, qt_a, MODE)                                                     # [BN, BM]
+    qt_b = qt_a
+    if QB > 0:
+        qt_b = _load_cols(qb, offs_m, sqn, m_in, DQK, QA, QB)
+        st += _dot(k_b, qt_b, MODE)
+    st = st * qk_scale
+    qx, qy, qz, qn, qc, qe, qu = _side(POS, IDS, spb, b64, offs_m, m_in, N, w, DIST, CODES_ELEM or CODES_TILE)
+    t = st
+    if DIST:
+        t = _dist(kx, ky, kz, qx, qy, qz, kn, True)
+        st += t
+    if CODES_TILE:
+        st = _codes(st, kc, ke, ku, n_in, qc, qe, qu, m_in, cwa, cwe)
+    elif CODES_ELEM:
+        eq_c, eq_e = kc[:, None] == qc[None, :], ke[:, None] == qe[None, :]
+        st = st + tl.where(eq_c, cwa, 0.0) + tl.where(eq_e, cwe, 0.0)
+    elif CODES:
+        st = st + (same_c * cwa + same_e * cwe)
+    lse = tl.load(LSE + bh64 * N + offs_m, mask=m_in, other=0.0)
+    delta = tl.load(DELTA + bh64 * N + offs_m, mask=m_in, other=0.0)
+    # p <= 1 exactly (the forward and this kernel may round the scores differently)
+    pt = tl.where(n_in[:, None] & m_in[None, :], tl.math.exp2(tl.minimum(st - lse[None, :], 0.0)), 0.0)
+    do_a = _load_rows(dob, offs_m, sdon, m_in, DV, 0, VA)                          # [BM, VA]
+    dv_a += _dot(pt.to(do_a.dtype), do_a, MODE)
+    dpt = _dot(v_a, tl.trans(do_a), MODE)                                          # [BN, BM]
+    if VB > 0:
+        do_b = _load_rows(dob, offs_m, sdon, m_in, DV, VA, VB)
+        dv_b += _dot(pt.to(do_b.dtype), do_b, MODE)
+        dpt += _dot(v_b, tl.trans(do_b), MODE)
+    dst = pt * (dpt - delta[None, :])                                              # d loss / d s (natural units)
+    dk_a += _dot(dst.to(qt_a.dtype), tl.trans(qt_a), MODE)
+    if QB > 0:
+        dk_b += _dot(dst.to(qt_b.dtype), tl.trans(qt_b), MODE)
+    if FUSED_DQ:
+        dqp = DQ32 + bh64 * N * DQK
+        cols = tl.arange(0, QA)
+        dq_a = _dot(tl.trans(dst).to(k_a.dtype), k_a, MODE) * scale                 # [BM, QA]
+        tl.atomic_add(dqp + offs_m[:, None] * DQK + cols[None, :], dq_a, mask=m_in[:, None] & (cols < DQK)[None, :], sem="relaxed")
+        if QB > 0:
+            cols_b = QA + tl.arange(0, QB)
+            dq_b = _dot(tl.trans(dst).to(k_b.dtype), k_b, MODE) * scale
+            tl.atomic_add(dqp + offs_m[:, None] * DQK + cols_b[None, :], dq_b, mask=m_in[:, None] & (cols_b < DQK)[None, :], sem="relaxed")
+    if GRAD_W:                                                                     # -|p_i - p_j|^2 = t / w - |p_i|^2 (qn = -w |p_i|^2)
+        gw += tl.sum(dst * (t + qn[None, :]), 1) * inv_w
+    if GRAD_CW and CODES_TILE:
+        if ku & qu:
+            rs = tl.sum(dst, 1)
+            ga += tl.where(_first(kc, n_in) == _first(qc, m_in), rs, 0.0)
+            ge += tl.where(_first(ke, n_in) == _first(qe, m_in), rs, 0.0)
+        else:
+            ga += tl.sum(tl.where(kc[:, None] == qc[None, :], dst, 0.0), 1)
+            ge += tl.sum(tl.where(ke[:, None] == qe[None, :], dst, 0.0), 1)
+    elif GRAD_CW:
+        if CODES_ELEM:
+            ga += tl.sum(tl.where(eq_c, dst, 0.0), 1)
+            ge += tl.sum(tl.where(eq_e, dst, 0.0), 1)
+        else:
+            rs = tl.sum(dst, 1)
+            ga += rs * same_c
+            ge += rs * same_e
+    return dk_a, dk_b, dv_a, dv_b, gw, ga, ge
+
+
+@triton.jit
+def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, TILES, DO, LSE, DELTA, DK, DV_, DW, DCW, DQ32, qk_scale, scale, H, N, spb,
               sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdob, sdoh, sdon, sdkb, sdkh, sdkn, sdvb, sdvh, sdvn,
               DQK: tl.constexpr, QA: tl.constexpr, QB: tl.constexpr, DV: tl.constexpr, VA: tl.constexpr, VB: tl.constexpr,
               DIST: tl.constexpr, CODES: tl.constexpr, GRAD_W: tl.constexpr, GRAD_CW: tl.constexpr, MODE: tl.constexpr,
-              BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FUSED_DQ: tl.constexpr, DO_DV: tl.constexpr = True, DO_DK: tl.constexpr = True):
-    """one key block: loops over the query blocks; dk, dv and the weight gradients of the block (scores in the [key, query] orientation). FUSED_DQ: also dq,
-    accumulated with atomic adds into the float32 DQ32 [B, H, N, DQK] (one pass over the scores instead of two). DO_DV / DO_DK: only dv (P^T dO: no dP), or only
-    dk, dq and the weight gradients (SPLIT_DV: two launches with fewer accumulators live each)"""
+              BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FUSED_DQ: tl.constexpr, ORDERED: tl.constexpr):
+    """one key block: loops over the query blocks; dk, dv and the weight gradients of the block. FUSED_DQ: also dq, accumulated with atomic adds into the float32
+    DQ32 [B, H, N, DQK] (one pass over the scores instead of two). ORDERED: TILES (CODES): the query tiles in the order uniform first (as _fwd: two loops, a uniform key
+    tile against the uniform query tiles with one number per tile)"""
     pid_n, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // H, bh % H
     b64, h64 = b.to(tl.int64), h.to(tl.int64)
+    bh64 = b64 * H + h64
     nv = tl.load(NV)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     n_in = offs_n < nv
     qb, kb, vb, dob = Q + b64 * sqb + h64 * sqh, K + b64 * skb + h64 * skh, V + b64 * svb + h64 * svh, DO + b64 * sdob + h64 * sdoh
     k_a = _load_rows(kb, offs_n, skn, n_in, DQK, 0, QA)
+    v_a = _load_rows(vb, offs_n, svn, n_in, DV, 0, VA)
+    k_b, v_b = k_a, v_a
     if QB > 0:
         k_b = _load_rows(kb, offs_n, skn, n_in, DQK, QA, QB)
-    if DO_DK:
-        v_a = _load_rows(vb, offs_n, svn, n_in, DV, 0, VA)
-        if VB > 0:
-            v_b = _load_rows(vb, offs_n, svn, n_in, DV, VA, VB)
+    if VB > 0:
+        v_b = _load_rows(vb, offs_n, svn, n_in, DV, VA, VB)
     w = 0.0
     cwa = 0.0
     cwe = 0.0
@@ -204,73 +357,57 @@ def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DK, DV_, DW, DCW, DQ
     if CODES:
         cwa = tl.load(CW + 2 * h64) * 1.4426950408889634
         cwe = tl.load(CW + 2 * h64 + 1) * 1.4426950408889634
-    if DO_DK:
-        dk_a = tl.zeros([BLOCK_N, QA], tl.float32)
-        if QB > 0:
-            dk_b = tl.zeros([BLOCK_N, QB], tl.float32)
-    if DO_DV:
-        dv_a = tl.zeros([BLOCK_N, VA], tl.float32)
-        if VB > 0:
-            dv_b = tl.zeros([BLOCK_N, VB], tl.float32)
+    dk_a = tl.zeros([BLOCK_N, QA], tl.float32)
+    dv_a = tl.zeros([BLOCK_N, VA], tl.float32)
+    dk_b, dv_b = dk_a, dv_a
+    if QB > 0:
+        dk_b = tl.zeros([BLOCK_N, QB], tl.float32)
+    if VB > 0:
+        dv_b = tl.zeros([BLOCK_N, VB], tl.float32)
     gw = tl.zeros([BLOCK_N], tl.float32)
     ga = tl.zeros([BLOCK_N], tl.float32)
     ge = tl.zeros([BLOCK_N], tl.float32)
-    hi = tl.where(pid_n * BLOCK_N < nv, nv, 0)
-    for start_m in tl.range(0, hi, BLOCK_M):
-        offs_m = start_m + tl.arange(0, BLOCK_M)
-        m_in = offs_m < nv
-        qt_a = _load_cols(qb, offs_m, sqn, m_in, DQK, 0, QA)                      # [QA, BM]
-        st = _dot(k_a, qt_a, MODE)                                                 # [BN, BM]
-        if QB > 0:
-            qt_b = _load_cols(qb, offs_m, sqn, m_in, DQK, QA, QB)
-            st += _dot(k_b, qt_b, MODE)
-        st, d2, sa, se = _bias(st * qk_scale, offs_n, offs_m, n_in, m_in, POS, spb, b64, IDS, N, w, cwa, cwe, DIST, CODES)
-        lse = tl.load(LSE + (b64 * H + h64) * N + offs_m, mask=m_in, other=0.0)
-        delta = tl.load(DELTA + (b64 * H + h64) * N + offs_m, mask=m_in, other=0.0)
-        # p <= 1 exactly (the forward and this kernel may round the scores differently)
-        pt = tl.where(n_in[:, None] & m_in[None, :], tl.math.exp2(tl.minimum(st - lse[None, :], 0.0)), 0.0)
-        do_a = _load_rows(dob, offs_m, sdon, m_in, DV, 0, VA)                      # [BM, VA]
-        if VB > 0:
-            do_b = _load_rows(dob, offs_m, sdon, m_in, DV, VA, VB)
-        if DO_DV:
-            dv_a += _dot(pt.to(do_a.dtype), do_a, MODE)
-            if VB > 0:
-                dv_b += _dot(pt.to(do_b.dtype), do_b, MODE)
-        if DO_DK:
-            dpt = _dot(v_a, tl.trans(do_a), MODE)                                  # [BN, BM]
-            if VB > 0:
-                dpt += _dot(v_b, tl.trans(do_b), MODE)
-            dst = pt * (dpt - delta[None, :])                                      # d loss / d s (natural units)
-            dk_a += _dot(dst.to(qt_a.dtype), tl.trans(qt_a), MODE)
-            if QB > 0:
-                dk_b += _dot(dst.to(qt_b.dtype), tl.trans(qt_b), MODE)
-        if FUSED_DQ and DO_DK:
-            dqp = DQ32 + (b64 * H + h64) * N * DQK
-            cols = tl.arange(0, QA)
-            dq_a = _dot(tl.trans(dst).to(k_a.dtype), k_a, MODE) * scale             # [BM, QA]
-            tl.atomic_add(dqp + offs_m[:, None] * DQK + cols[None, :], dq_a, mask=m_in[:, None] & (cols < DQK)[None, :], sem="relaxed")
-            if QB > 0:
-                cols_b = QA + tl.arange(0, QB)
-                dq_b = _dot(tl.trans(dst).to(k_b.dtype), k_b, MODE) * scale
-                tl.atomic_add(dqp + offs_m[:, None] * DQK + cols_b[None, :], dq_b, mask=m_in[:, None] & (cols_b < DQK)[None, :], sem="relaxed")
-        if GRAD_W and DO_DK:
-            gw += tl.sum(-dst * d2, 1)
-        if GRAD_CW and DO_DK:
-            ga += tl.sum(dst * sa, 1)
-            ge += tl.sum(dst * se, 1)
+    kx, ky, kz, kn, kc, ke, ku = _side(POS, IDS, spb, b64, offs_n, n_in, N, w, DIST, CODES)        # the key side, once
+    kx, ky, kz = 2 * w * kx, 2 * w * ky, 2 * w * kz
+    inv_w = 1.0 / w
+    live = pid_n * BLOCK_N < nv
+    if CODES and ORDERED:
+        n_uni = tl.where(live & ku, tl.load(TILES), 0)
+        n_all = tl.where(live, tl.load(TILES + 1), 0)
+        order, tchain, tent = TILES + 2, TILES + 2 + N, TILES + 2 + 2 * N
+        kc0, ke0 = _first(kc, n_in), _first(ke, n_in)
+        for it in tl.range(0, n_uni):
+            qt = tl.load(order + it)
+            same_c = (tl.load(tchain + qt) == kc0).to(tl.float32)
+            same_e = (tl.load(tent + qt) == ke0).to(tl.float32)
+            dk_a, dk_b, dv_a, dv_b, gw, ga, ge = _bwd_step(qt * BLOCK_M, k_a, k_b, v_a, v_b, dk_a, dk_b, dv_a, dv_b, gw, ga, ge, qb, dob, sqn, sdon, nv, n_in,
+                                                           LSE, DELTA, DQ32, bh64, qk_scale, scale, kx, ky, kz, kn, kc, ke, POS, IDS, spb, b64, N, w, inv_w,
+                                                           cwa, cwe, same_c, same_e, DQK, QA, QB, DV, VA, VB, DIST, CODES, False, GRAD_W, GRAD_CW, MODE,
+                                                           BLOCK_M, FUSED_DQ)
+        for it in tl.range(n_uni, n_all):
+            qt = tl.load(order + it)
+            dk_a, dk_b, dv_a, dv_b, gw, ga, ge = _bwd_step(qt * BLOCK_M, k_a, k_b, v_a, v_b, dk_a, dk_b, dv_a, dv_b, gw, ga, ge, qb, dob, sqn, sdon, nv, n_in,
+                                                           LSE, DELTA, DQ32, bh64, qk_scale, scale, kx, ky, kz, kn, kc, ke, POS, IDS, spb, b64, N, w, inv_w,
+                                                           cwa, cwe, 0.0, 0.0, DQK, QA, QB, DV, VA, VB, DIST, CODES, True, GRAD_W, GRAD_CW, MODE,
+                                                           BLOCK_M, FUSED_DQ)
+    else:
+        hi = tl.where(live, nv, 0)
+        for start_m in tl.range(0, hi, BLOCK_M):
+            dk_a, dk_b, dv_a, dv_b, gw, ga, ge = _bwd_step(start_m, k_a, k_b, v_a, v_b, dk_a, dk_b, dv_a, dv_b, gw, ga, ge, qb, dob, sqn, sdon, nv, n_in,
+                                                           LSE, DELTA, DQ32, bh64, qk_scale, scale, kx, ky, kz, kn, kc, ke, POS, IDS, spb, b64, N, w, inv_w,
+                                                           cwa, cwe, 0.0, 0.0, DQK, QA, QB, DV, VA, VB, DIST, False, False, GRAD_W, GRAD_CW, MODE,
+                                                           BLOCK_M, FUSED_DQ, CODES, ku)
     n_all = offs_n < N
     dkb, dvb = DK + b64 * sdkb + h64 * sdkh, DV_ + b64 * sdvb + h64 * sdvh
-    if DO_DK:
-        _store_rows(dkb, offs_n, sdkn, n_all, (dk_a * scale).to(DK.dtype.element_ty), DQK, 0, QA)
-        if QB > 0:
-            _store_rows(dkb, offs_n, sdkn, n_all, (dk_b * scale).to(DK.dtype.element_ty), DQK, QA, QB)
-    if DO_DV:
-        _store_rows(dvb, offs_n, sdvn, n_all, dv_a.to(DV_.dtype.element_ty), DV, 0, VA)
-        if VB > 0:
-            _store_rows(dvb, offs_n, sdvn, n_all, dv_b.to(DV_.dtype.element_ty), DV, VA, VB)
-    if GRAD_W and DO_DK:
+    _store_rows(dkb, offs_n, sdkn, n_all, (dk_a * scale).to(DK.dtype.element_ty), DQK, 0, QA)
+    if QB > 0:
+        _store_rows(dkb, offs_n, sdkn, n_all, (dk_b * scale).to(DK.dtype.element_ty), DQK, QA, QB)
+    _store_rows(dvb, offs_n, sdvn, n_all, dv_a.to(DV_.dtype.element_ty), DV, 0, VA)
+    if VB > 0:
+        _store_rows(dvb, offs_n, sdvn, n_all, dv_b.to(DV_.dtype.element_ty), DV, VA, VB)
+    if GRAD_W:
         tl.atomic_add(DW + b64 * H + h64, tl.sum(gw, 0), sem="relaxed")
-    if GRAD_CW and DO_DK:
+    if GRAD_CW:
         tl.atomic_add(DCW + 2 * h64, tl.sum(ga, 0), sem="relaxed")
         tl.atomic_add(DCW + 2 * h64 + 1, tl.sum(ge, 0), sem="relaxed")
 
@@ -307,6 +444,8 @@ def _bwd_dq(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DQ, qk_scale, scale, H
     dq_a = tl.zeros([BLOCK_M, QA], tl.float32)
     if QB > 0:
         dq_b = tl.zeros([BLOCK_M, QB], tl.float32)
+    qx, qy, qz, _, qc, qe, qu = _side(POS, IDS, spb, b64, offs_m, m_in, N, w, DIST, CODES)        # the query side, once
+    qx, qy, qz = 2 * w * qx, 2 * w * qy, 2 * w * qz
     hi = tl.where(pid_m * BLOCK_M < nv, nv, 0)
     for start_n in tl.range(0, hi, BLOCK_N):
         offs_n = start_n + tl.arange(0, BLOCK_N)
@@ -316,7 +455,12 @@ def _bwd_dq(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DQ, qk_scale, scale, H
         if QB > 0:
             k_b = _load_rows(kb, offs_n, skn, n_in, DQK, QA, QB)
             s += _dot(q_b, tl.trans(k_b), MODE)
-        s, d2, sa, se = _bias(s * qk_scale, offs_m, offs_n, m_in, n_in, POS, spb, b64, IDS, N, w, cwa, cwe, DIST, CODES)
+        s = s * qk_scale
+        kx, ky, kz, kn, kc, ke, ku = _side(POS, IDS, spb, b64, offs_n, n_in, N, w, DIST, CODES)
+        if DIST:
+            s += _dist(qx, qy, qz, kx, ky, kz, kn, False)
+        if CODES:
+            s = _codes(s, qc, qe, qu, m_in, kc, ke, ku, n_in, cwa, cwe)
         p = tl.where(m_in[:, None] & n_in[None, :], tl.math.exp2(tl.minimum(s - lse[:, None], 0.0)), 0.0)
         dp = _dot(do_a, _load_cols(vb, offs_n, svn, n_in, DV, 0, VA), MODE)        # [BM, BN]
         if VB > 0:
@@ -339,13 +483,11 @@ def _config(half: bool, n: int, width: int, kernel: str):
         if kernel in CONFIG_OVERRIDE:
             return CONFIG_OVERRIDE[kernel]
         if width == 64:         # one 64-wide block (mini_aligned): atoms 48 x 4 x 2048 forward + backward 11.6 ms (76 wide: 21.9), tokens 48 x 16 x 256 2.3 ms (2.6)
-            if n > 1024:
-                return {"fwd": (128, 64, 4, 3), "fused": (32, 64, 4, 3)}.get(kernel, (64, 64, 4, 2))
-            return {"fwd": (32, 32, 4, 2), "fused": (64, 64, 4, 1)}.get(kernel, (64, 64, 4, 2))
+            if n > 1024:        # (re-swept after the two-loop code terms: atoms forward 1.78 ms with at most 168 registers, backward 6.68 ms)
+                return {"fwd": (128, 64, 4, 2), "fused": (32, 64, 4, 3)}.get(kernel, (64, 64, 4, 2))
+            return {"fwd": (128, 64, 4, 1), "fused": (32, 64, 4, 2)}.get(kernel, (64, 64, 4, 2))      # tokens forward 0.25 ms, backward 1.02 ms
         if kernel == "fused":
             return (64, 64, 4, 2) if n > 1024 else (32, 128, 4, 2)
-        if kernel == "dv":
-            return (64, 64, 4, 2)
         return {"fwd": (128, 32, 4, 2), "dkdv": (32, 128, 8, 2), "dq": (128, 32, 4, 2)}[kernel]
     return {"fwd": (64, 32, 4, 2), "dkdv": (32, 64, 4, 2), "dq": (64, 32, 4, 2), "fused": (32, 64, 4, 3)}[kernel]
 
@@ -357,8 +499,10 @@ def _fused(half: bool, n: int) -> bool:
 
 
 FUSED_DQ = True
-SPLIT_DV = False            # dv in a separate launch (see _bwd_dkdv)
+ORDERED_ROWS = 1024         # more rows: the tiles in the order uniform first, two loops (_tile_order); fewer (the tokens): one loop, the uniform tiles by a branch
 CONFIG_OVERRIDE = {}        # {kernel: (BLOCK_M, BLOCK_N, warps, stages)}: the sweeps (scripts/diagnose)
+MAXNREG = {}                # {"fwd" / "bwd": registers per thread}: a cap (3 programs of 4 warps per SM instead of 2; default: 168 for the 64-wide half-precision
+                            # forward of more than 1024 rows, 1.96 -> 1.78 ms at the atoms)
 
 
 def _mode(dtype: torch.dtype) -> int:
@@ -367,6 +511,29 @@ def _mode(dtype: torch.dtype) -> int:
     if dtype == torch.bfloat16:
         return MODES["bf16"]
     return MODES["tf32x3"] if torch.get_float32_matmul_precision() == "highest" else MODES["tf32"]
+
+
+def _tile_order(ids: torch.Tensor, n_valid: torch.Tensor, tile: int) -> torch.Tensor:
+    """ids [2, N] (chain, entity; int32) -> int32 [2 + 3 N]: the number of uniform key tiles of `tile` rows (one chain and one entity over their real rows), the
+    number of tiles with real rows, the tiles in the order uniform, the others, the empty ones (padded to N entries), the chain and the entity of every tile
+    (its first real row). Torch ops on the device (no synchronisation)"""
+    n = ids.shape[1]
+    nt = -(-n // tile)
+    big = 2 ** 30
+    real = (torch.arange(nt * tile, device=ids.device) < n_valid).view(nt, tile)
+    x = F.pad(ids, (0, nt * tile - n)).view(2, nt, tile)
+    lo = torch.where(real, x, big).amin(-1)
+    hi = torch.where(real, x, -big).amax(-1)
+    has = real.any(-1)
+    uni = (lo == hi).all(0) & has
+    key = torch.where(uni, 0, torch.where(has, 1, 2))
+    order = torch.sort(key, stable=True).indices.to(torch.int32)
+    out = torch.zeros(2 + 3 * n, device=ids.device, dtype=torch.int32)
+    out[0], out[1] = uni.sum(), has.sum()
+    out[2:2 + nt] = order
+    out[2 + n:2 + n + nt] = lo[0]
+    out[2 + 2 * n:2 + 2 * n + nt] = lo[1]
+    return out
 
 
 def _dummy(device) -> torch.Tensor:
@@ -387,12 +554,16 @@ def _attention_fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, n_valid: t
     lse = torch.empty(B, H, N, device=q.device, dtype=torch.float32)
     bm, bn, warps, stages = _config(mode >= MODES["bf16"], N, qa + qb, "fwd")
     z = _dummy(q.device)
+    ordered = ids is not None and N > ORDERED_ROWS
+    tiles = _tile_order(ids, n_valid, bn) if ordered else z
+    cap = MAXNREG.get("fwd", 168 if mode >= MODES["bf16"] and N > 1024 and qa + qb == 64 and "fwd" not in CONFIG_OVERRIDE else None)
+    extra = {"maxnreg": cap} if cap else {}
     _fwd[(triton.cdiv(N, bm), B * H)](
         q, k, v, pos if pos is not None else z, w if w is not None else z, ids if ids is not None else z, code_weight if code_weight is not None else z,
-        n_valid, o, lse, scale * LOG2E, H, N, pos.stride(0) if pos is not None else 0,
+        n_valid, tiles, o, lse, scale * LOG2E, H, N, pos.stride(0) if pos is not None else 0,
         *q.stride()[:3], *k.stride()[:3], *v.stride()[:3], *o.stride()[:3],
         DQK=dqk, QA=qa, QB=qb, DV=dv, VA=va, VB=vb, DIST=pos is not None, CODES=ids is not None, MODE=mode,
-        BLOCK_M=bm, BLOCK_N=bn, num_warps=warps, num_stages=stages)
+        BLOCK_M=bm, BLOCK_N=bn, ORDERED=ordered, num_warps=warps, num_stages=stages, **extra)
     return o, lse
 
 
@@ -410,7 +581,10 @@ def _attention_bwd(do: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.
     B, H, N, _ = q.shape
     dqk, qa, qb, dv, va, vb = _widths(q, v)
     do = do if do.stride(-1) == 1 else do.contiguous()
-    delta = (o.float() * do.float()).sum(-1).contiguous()                              # [B, H, N]
+    delta = torch.empty(B, H, N, device=q.device, dtype=torch.float32)                 # rowsum(o * do)
+    pd = triton.next_power_of_2(dv)
+    blk = max(1, 4096 // pd)
+    _bwd_delta[(triton.cdiv(B * H * N, blk),)](o.contiguous(), do.contiguous(), delta, B * H * N, DV=dv, PD=pd, BLOCK=blk, num_warps=4)
     dq, dk = torch.empty_like(q), torch.empty_like(k)
     dvv = torch.empty_like(v)
     gw = torch.zeros(B, H, device=q.device, dtype=torch.float32)
@@ -424,16 +598,13 @@ def _attention_bwd(do: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.
     dq32 = torch.zeros(B, H, N, dqk, device=q.device, dtype=torch.float32) if fused else z
     bm, bn, warps, stages = _config(half, N, qa + qb, "fused" if fused else "dkdv")
     flags.update(BLOCK_M=bm, BLOCK_N=bn)
-    args = (q, k, v, *common, do, lse, delta, dk, dvv, gw, gcw, dq32, scale * LOG2E, scale, H, N, sp,
+    ordered = ids is not None and N > ORDERED_ROWS
+    tiles = _tile_order(ids, n_valid, bm) if ordered else z                          # the query tiles
+    args = (q, k, v, *common, tiles, do, lse, delta, dk, dvv, gw, gcw, dq32, scale * LOG2E, scale, H, N, sp,
             *q.stride()[:3], *k.stride()[:3], *v.stride()[:3], *do.stride()[:3], *dk.stride()[:3], *dvv.stride()[:3])
-    grads = dict(GRAD_W=grad_w and pos is not None, GRAD_CW=grad_cw and ids is not None, FUSED_DQ=fused)
-    if SPLIT_DV:                                                                  # dv in a launch of its own: fewer accumulators live in each
-        bm2, bn2, w2, s2 = _config(half, N, qa + qb, "dv")
-        _bwd_dkdv[(triton.cdiv(N, bn2), B * H)](*args, **{**grads, "GRAD_W": False, "GRAD_CW": False, "FUSED_DQ": False}, DO_DV=True, DO_DK=False,
-                                                num_warps=w2, num_stages=s2, **{**flags, "BLOCK_M": bm2, "BLOCK_N": bn2})
-        _bwd_dkdv[(triton.cdiv(N, bn), B * H)](*args, **grads, DO_DV=False, DO_DK=True, num_warps=warps, num_stages=stages, **flags)
-    else:
-        _bwd_dkdv[(triton.cdiv(N, bn), B * H)](*args, **grads, num_warps=warps, num_stages=stages, **flags)
+    grads = dict(GRAD_W=grad_w and pos is not None, GRAD_CW=grad_cw and ids is not None, FUSED_DQ=fused, ORDERED=ordered)
+    extra = {"maxnreg": MAXNREG["bwd"]} if MAXNREG.get("bwd") else {}
+    _bwd_dkdv[(triton.cdiv(N, bn), B * H)](*args, **grads, num_warps=warps, num_stages=stages, **flags, **extra)
     if fused:
         return dq32.to(q.dtype), dk, dvv, gw, gcw
     bm, bn, warps, stages = _config(half, N, qa + qb, "dq")

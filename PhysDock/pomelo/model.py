@@ -102,10 +102,11 @@ class Pomelo(nn.Module):
         for block in self.dit.token_dit.blocks:
             block.attention.backend = token
 
-    def prepare_training(self, compile: bool = True, checkpoint_blocks: bool = False) -> None:
+    def prepare_training(self, compile: bool = True, checkpoint_blocks: bool = False, cuda_graphs: bool = False) -> None:
         """every DiT block: torch.compile (static shapes: PhysDock pads the crop), optionally inside activation checkpointing (less memory, one more forward), used while
         gradients are on (validation and sampling, other numbers of samples, stay eager); the encoder and the parts of the decoder between the DiTs (the input
-        geometry, pool / unpool, the heads) compiled as regions of their own"""
+        geometry, pool / unpool, the heads) compiled as regions of their own. cuda_graphs: the regions as CUDA graphs (torch.compile mode "reduce-overhead"):
+        one launch per region instead of hundreds of small kernels from Python"""
         def wrap(owner, name, compiled, checkpointed=False):
             eager = getattr(owner, name)
 
@@ -114,11 +115,13 @@ class Pomelo(nn.Module):
                     return eager(*args)
                 return checkpoint(compiled, *args, use_reentrant=False) if checkpointed else compiled(*args)
             setattr(owner, name, forward)
+        mode = "reduce-overhead" if cuda_graphs else None
+        self.cuda_graphs = compile and cuda_graphs                  # the training step then starts with torch.compiler.cudagraph_mark_step_begin (PhysDockLitModule)
         if compile:
             torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
         for block in self.blocks():
-            wrap(block, "forward", torch.compile(block.forward, dynamic=False) if compile else block.forward, checkpoint_blocks)
+            wrap(block, "forward", torch.compile(block.forward, dynamic=False, mode=mode) if compile else block.forward, checkpoint_blocks)
         if compile:
             wrap(self.diffusion_conditioning, "forward", torch.compile(self.diffusion_conditioning.forward, dynamic=False))
             for name in ("inputs", "to_tokens", "to_atoms", "heads"):
-                wrap(self.dit, name, torch.compile(getattr(self.dit, name), dynamic=False))
+                wrap(self.dit, name, torch.compile(getattr(self.dit, name), dynamic=False, mode=mode))
