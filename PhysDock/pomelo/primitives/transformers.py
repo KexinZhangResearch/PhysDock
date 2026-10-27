@@ -102,10 +102,13 @@ class TypedDiTBlock(nn.Module):
         hidden_align: the hidden widths of the transition (TypedTransition align)
         zero_gates: the AdaLN gates start at 0 (AdaLN-Zero)
         peri_ln: the output of every sublayer normalised before the gate (see above)
+        adaln: False: no time input and no AdaLN: s += gamma * TypedNorm_out(update(TypedNorm(s))), the input norms with a learned gain per channel (the
+            AdaLN scale), the 0e shift left to the bias of the sublayer's input projection, gamma a learned gate per channel (0 at the start: the block
+            starts as the identity, as AdaLN-Zero), the distance weights w_h learned constants per head; t is ignored
     """
 
     def __init__(self, mult: Mult, no_heads: int, c_t: int, c_product: int, rope_res: int, rope_chain: int, direction_length: float, chain_codes: int = 0,
-                 c_head: Mult = None, hidden_align: Mult = None, zero_gates: bool = True, peri_ln: bool = False) -> None:
+                 c_head: Mult = None, hidden_align: Mult = None, zero_gates: bool = True, peri_ln: bool = False, adaln: bool = True) -> None:
         super().__init__()
         self.mult = {k: c for k, c in mult.items() if c}
         self.product = GeometricProduct(self.mult, self.mult, c_product)
@@ -113,9 +116,18 @@ class TypedDiTBlock(nn.Module):
         self.attention = GlobalAttention(self.mult, no_heads, rope_res, rope_chain, direction_length, chain_codes=chain_codes, c_head=c_head)
         self.transition = TypedTransition(self.mult, align=hidden_align)
         self.transition.norm = None
-        self.norm = TypedNorm(self.mult, affine=False)
+        self.adaln = adaln
+        if adaln:
+            self.norm = TypedNorm(self.mult, affine=False)
+        else:                                                   # a norm with a learned gain per sublayer (the AdaLN scale, constant), gates per channel
+            self.norm_in = nn.ModuleList([TypedNorm(self.mult) for _ in range(3)])
+            self.gamma = nn.ParameterList([nn.ParameterDict({k: nn.Parameter(torch.full((c,), 0.0 if zero_gates else 1.0)) for k, c in self.mult.items()})
+                                           for _ in range(3)])
+            self.dist_log = nn.Parameter(torch.zeros(no_heads))  # w_h = W0 exp(dist_log): the distance weights, constants
         self.norm_out = nn.ModuleList([TypedNorm(self.mult, center_0e=False) for _ in range(3)]) if peri_ln else None   # product, attention, transition
         self.width = sum(self.mult.values())
+        if not adaln:
+            return
         self.linear_mod = nn.Linear(c_t, 3 * (self.mult["0e"] + 2 * self.width))
         self.linear_dist = nn.Linear(c_t, no_heads)                                              # w_h(t) = W0 exp(linear_dist(t)) >= 0: local at small noise, global at large
         with torch.no_grad():
@@ -135,7 +147,9 @@ class TypedDiTBlock(nn.Module):
         return dict(zip(self.mult, v.split(list(self.mult.values()), dim=-1)))
 
     def forward(self, s: Feats, pos: torch.Tensor, t: torch.Tensor, geo: Dict[str, torch.Tensor]) -> Feats:
-        """s {kind: [B, N, C] / [B, N, 3, C]}, pos [B, N, 3] (centred), t [B, c_t], geo: the static geometry of the attention -> s"""
+        """s {kind: [B, N, C] / [B, N, 3, C]}, pos [B, N, 3] (centred), t [B, c_t] (unused without AdaLN), geo: the static geometry of the attention -> s"""
+        if not self.adaln:
+            return self._forward_plain(s, pos, geo)
         tt = F.silu(t)
         m = self.linear_mod(tt)[:, None]                                                         # [B, 1, ...]: per sample, the same for all rows
         w = W0 * torch.exp(self.linear_dist(tt).clamp(max=W_MAX_LOG))                           # log-parametrised: a relative step per update (softplus at 0.05: 20x slower)
@@ -149,6 +163,18 @@ class TypedDiTBlock(nn.Module):
             if self.norm_out is not None:
                 u = self.norm_out[i](u)
             s = add(s, {k: G.scale(v, k, ga[k], "0e")[0] for k, v in u.items()})
+        return s
+
+
+    def _forward_plain(self, s: Feats, pos: torch.Tensor, geo: Dict[str, torch.Tensor]) -> Feats:
+        b = pos.shape[0]
+        w = (W0 * torch.exp(self.dist_log.clamp(max=W_MAX_LOG)))[None].expand(b, -1)
+        updates = (lambda x: self.product(x, normed=True), lambda x: self.attention(x, pos, w, geo), lambda x: self.transition(x, normed=True))
+        for i, update in enumerate(updates):
+            u = update(self.norm_in[i](s))
+            if self.norm_out is not None:
+                u = self.norm_out[i](u)
+            s = add(s, {k: G.scale(v, k, self.gamma[i][k], "0e")[0] for k, v in u.items()})
         return s
 
 

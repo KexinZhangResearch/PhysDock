@@ -1,0 +1,9 @@
+# r6121 simplified: no AdaLN and no time input (Sun, Jiang, Zhao, He 2025: noise conditioning is not necessary for flow matching). Every sublayer
+# s += gamma * norm_out(f(norm_in(s))): learned norm gains (the AdaLN scale, constant), the 0e shift in the biases of the input projections, gates gamma
+# per channel starting at 0 (AdaLN-Zero), the distance weights w_h constants per head. The diffuser, its preconditioning and the loss are unchanged.
+defaults:
+  - r6121
+  - _self_
+
+decoder:
+  adaln: false

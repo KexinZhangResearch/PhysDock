@@ -134,6 +134,22 @@ def _tiles(x_gt: torch.Tensor, atom_mask: torch.Tensor, conformer: torch.Tensor,
     return torch.cat([act.sum(1, keepdim=True).to(torch.int32), order], 1).contiguous()
 
 
+@torch.no_grad()
+def smooth_lddt_per_sample(x: torch.Tensor, x_gt: torch.Tensor, atom_mask: torch.Tensor, atom_to_conformer: torch.Tensor, max_clamp_distance: float = 15.):
+    """the two smooth lDDT terms of every sample, no gradient: x [S, N, 3] -> (all-pair loss [S], within-conformer loss [S]) (best-of-K selection)"""
+    x = x.float().contiguous()
+    x_gt, atom_mask = x_gt.float().contiguous(), atom_mask.float().contiguous()
+    conformer = atom_to_conformer.to(torch.int32).contiguous()
+    S, N = x.shape[:2]
+    nprog = triton.cdiv(N, BLOCK_I)
+    out = torch.empty(S, nprog, 4, device=x.device, dtype=torch.float32)
+    tiles = _tiles(x_gt, atom_mask, conformer, float(max_clamp_distance))
+    _lddt_fwd[(S, nprog)](x, x_gt, atom_mask, conformer, tiles, out, N, float(max_clamp_distance), nprog, tiles.shape[1] - 1, BI=BLOCK_I, BJ=BLOCK_J, num_warps=WARPS)
+    sums = out.sum(1)
+    per = sums[:, :2] / (1e-9 + sums[0, 2:])
+    return per[:, 0], per[:, 1]
+
+
 @torch.library.custom_op("pomelo::smooth_lddt_fwd", mutates_args=())
 def _fwd_op(x: torch.Tensor, x_gt: torch.Tensor, atom_mask: torch.Tensor, conformer: torch.Tensor, cutoff: float) -> List[torch.Tensor]:
     """-> [all, within] (scalars), the counts [2]"""
@@ -186,6 +202,48 @@ def _backward(ctx, grads):
 
 
 _fwd_op.register_autograd(_backward, setup_context=_setup)
+
+
+@torch.library.custom_op("pomelo::smooth_lddt_per_sample_fwd", mutates_args=())
+def _fwd_ps_op(x: torch.Tensor, x_gt: torch.Tensor, atom_mask: torch.Tensor, conformer: torch.Tensor, cutoff: float) -> List[torch.Tensor]:
+    """-> the two terms of every sample [S, 2], the counts [2]"""
+    S, N = x.shape[:2]
+    nprog = triton.cdiv(N, BLOCK_I)
+    out = torch.empty(S, nprog, 4, device=x.device, dtype=torch.float32)
+    tiles = _tiles(x_gt, atom_mask, conformer, cutoff)
+    _lddt_fwd[(S, nprog)](x, x_gt, atom_mask, conformer, tiles, out, N, cutoff, nprog, tiles.shape[1] - 1, BI=BLOCK_I, BJ=BLOCK_J, num_warps=WARPS)
+    sums = out.sum(1)
+    cnt = sums[0, 2:]
+    return [sums[:, :2] / (1e-9 + cnt), cnt]
+
+
+@_fwd_ps_op.register_fake
+def _(x, x_gt, atom_mask, conformer, cutoff):
+    return [x.new_empty(x.shape[0], 2, dtype=torch.float32), x.new_empty(2, dtype=torch.float32)]
+
+
+def _ps_backward(ctx, grads):
+    g = grads[0]                                                                         # [S, 2]: d loss / d (the terms of every sample)
+    x, x_gt, atom_mask, conformer, cnt = ctx.saved_tensors
+    co = (g / (1e-9 + cnt)).contiguous()
+    return _bwd_op(co, x, x_gt, atom_mask, conformer, ctx.cutoff), None, None, None, None
+
+
+def _ps_setup(ctx, inputs, output):
+    x, x_gt, atom_mask, conformer, cutoff = inputs
+    ctx.save_for_backward(x, x_gt, atom_mask, conformer, output[1])
+    ctx.cutoff = cutoff
+
+
+_fwd_ps_op.register_autograd(_ps_backward, setup_context=_ps_setup)
+
+
+def smooth_lddt_samples(x_denoised: torch.Tensor, x_gt: torch.Tensor, atom_mask: torch.Tensor, atom_to_conformer: torch.Tensor, max_clamp_distance: float = 15.):
+    """the two smooth lDDT terms of every sample, with gradient: x [S, N, 3] -> (all-pair [S], within-conformer [S]); their means are smooth_lddt"""
+    x = x_denoised.float().contiguous()
+    per = _fwd_ps_op(x, x_gt.detach().float().contiguous(), atom_mask.detach().float().contiguous(), atom_to_conformer.to(torch.int32).contiguous(),
+                     float(max_clamp_distance))[0]
+    return per[:, 0], per[:, 1]
 
 
 def smooth_lddt(x_denoised: torch.Tensor, x_gt: torch.Tensor, atom_mask: torch.Tensor, atom_to_conformer: torch.Tensor, max_clamp_distance: float = 15.):

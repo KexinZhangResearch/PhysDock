@@ -28,14 +28,19 @@ class Pomelo(nn.Module):
         sigma_data: data scale (Angstrom); x_normalised = x_Angstrom / sigma_data
         backend: "torch" or "triton": the attention kernels of PhysDock.pomelo.kernels (the TypedTransition kernel is slower than compiled torch: opt-in,
             set_kernel_backend)
+        xm_k: the noisy samples in groups of xm_k that share the noise level and differ in the noise (and the augmentation): the groups of the group
+            losses of PhysDockLoss (group_loss: best-of-K, group-relative weights); 1: off
     """
 
-    def __init__(self, num_augmentation_sample: int, encoder, decoder, diffusion, sigma_data: float, backend: str = "torch") -> None:
+    def __init__(self, num_augmentation_sample: int, encoder, decoder, diffusion, sigma_data: float, backend: str = "torch", xm_k: int = 1) -> None:
         super().__init__()
         if backend not in ("torch", "triton"):
             raise ValueError(f"backend must be torch or triton, got {backend!r}")
         self.num_augmentation_sample = num_augmentation_sample
         self.sigma_data = sigma_data
+        if num_augmentation_sample % xm_k:
+            raise ValueError(f"num_augmentation_sample {num_augmentation_sample} is not a multiple of xm_k {xm_k}")
+        self.xm_k = xm_k
         self.diffuser = build_diffuser(diffusion)
         self.diffusion_conditioning = ConditionEncoder(**encoder)
         self.dit = AllAtomDecoder(**decoder)
@@ -58,7 +63,7 @@ class Pomelo(nn.Module):
         """
         x_gt = batch["x_gt"] / self.sigma_data
         conds = self.dit.condition(batch, self.encode(batch))
-        z, t = self.diffuser.noising(x_gt, batch["atom_mask"], self.num_augmentation_sample)
+        z, t = self.diffuser.noising(x_gt, batch["atom_mask"], self.num_augmentation_sample, self.xm_k if self.training else 1)
         x_denoised = self.diffuser.denoise(self.dit, batch, z, t, conds)
         return {"x_gt": x_gt, "x_denoised": x_denoised, "x_hat": z, "t_hat": self.diffuser.noise_level(t), "stream_rms": self.stream_rms(conds)}
 

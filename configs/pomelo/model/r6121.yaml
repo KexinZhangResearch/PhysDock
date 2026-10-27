@@ -10,6 +10,7 @@ defaults:
 sigma_data: ${global.sigma_data}
 num_augmentation_sample: 48     # noisy samples per structure in training
 backend: torch                  # attention: torch (SDPA) | triton (PhysDock.pomelo.kernels; same matmul precision as torch)
+xm_k: 1                         # the 48 samples in groups of xm_k sharing t, differing in the noise: the groups of loss.group_loss (best-of-K, GRPO-style); 1: off
 
 encoder:                        # ConditionEncoder: PhysDock's features -> the conditions of the DiT, once per structure
   c_a: {"0e": 96, "0o": 16, "1o": 32, "1e": 16}       # atom stream: the scalar kinds (0e, 0o) of it are the atom conditions
@@ -44,6 +45,8 @@ decoder:                        # AllAtomDecoder: atom DiT -> pool to tokens -> 
   centroid_length: 16.0         # the input vector x - centroid squashed at this length (units of sigma_data_conformer)
   direction_length: 8.0         # the direction messages squashed at this length
   zero_gates: true              # the AdaLN gates start at 0 (AdaLN-Zero)
+  noise_conditioning: true      # false: the network does not see the noise level (AdaLN and w_h learned constants; Sun, ..., He 2025)
+  adaln: true                   # false: the simplified network: no AdaLN, no time input (learned norm gains and gates per sublayer, constant w_h)
   peri_ln: true                 # Peri-LN: the output of every sublayer normalised before its gate (bounded updates; without it the token stream outgrew float16)
 
 diffusion:

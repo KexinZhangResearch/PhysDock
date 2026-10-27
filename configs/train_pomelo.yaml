@@ -4,7 +4,7 @@
 #   python scripts/train/train.py --config-name train_pomelo model=tiny trainer.max_steps=200 data.samples_per_epoch=100     (quick test)
 #   python scripts/train/train.py --config-name train_pomelo trainer=ddp hydra.run.dir=logs/train/<run>
 defaults:
-  - model: r6121                  # pomelo/model/{r6121,tiny}.yaml
+  - model: r6121_plain            # pomelo/model/{r6121_plain (default: no AdaLN, no t), r6121 (AdaLN + t), r6121_edm, tiny}.yaml
   - features@features             # pomelo/features.yaml: training featurisation
   - features@val_features         # validation featurisation (inference settings)
   - loss@loss                     # pomelo/loss.yaml

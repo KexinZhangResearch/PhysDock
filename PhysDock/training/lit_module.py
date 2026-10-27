@@ -190,6 +190,7 @@ class PhysDockLitModule(L.LightningModule):
             from PhysDock.training.muon import MuonAdamW, split_parameters
             mu = self.optim.get("muon", {})
             groups = split_parameters(self.model, decay, getattr(self.model, "adamw_parameter", lambda n, p: min(p.shape) < 16))
+            groups[2]["params"] += [p for p in self.loss_fn.parameters() if p.requires_grad]      # EDM2's loss-weight MLP: AdamW, no weight decay
             optimizer = MuonAdamW(groups, lr=self.optim["lr"], betas=tuple(self.optim["betas"]), eps=self.optim["eps"], weight_decay=decay,
                                   momentum=mu.get("momentum", 0.95), nesterov=mu.get("nesterov", True), ns_steps=mu.get("ns_steps", 5),
                                   update_scale=mu.get("update_scale", 0.2))
@@ -198,7 +199,7 @@ class PhysDockLitModule(L.LightningModule):
                   f"tensors ({sum(p.numel() for g in groups[1:] for p in g['params']) / 1e6:.2f}M)", flush=True)
         elif kind == "adamw":
             groups = [{"params": [p for p in params if p.ndim >= 2], "weight_decay": decay},        # weight matrices
-                      {"params": [p for p in params if p.ndim < 2], "weight_decay": 0.0}]           # biases, norm scales, other vectors
+                      {"params": [p for p in params if p.ndim < 2] + [p for p in self.loss_fn.parameters() if p.requires_grad], "weight_decay": 0.0}]
             optimizer = torch.optim.AdamW(groups, lr=self.optim["lr"], betas=tuple(self.optim["betas"]), eps=self.optim["eps"],
                                           fused=self.device.type == "cuda" and self.trainer.precision != "16-mixed")    # 16-mixed: Lightning unscales before clipping
         else:

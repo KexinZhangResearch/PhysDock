@@ -89,21 +89,34 @@ class AllAtomDecoder(nn.Module):
         centroid_length: the input vector x - centroid squashed at this length (units of 4 A)
         direction_length: the direction messages squashed at this length (units of 4 A)
         zero_gates: the AdaLN gates start at 0 (AdaLN-Zero, as PhysDock)
+        noise_conditioning: False: the network does not see the noise level (Sun, Jiang, Zhao, He 2025, "Is Noise Conditioning Necessary for Denoising
+            Generative Models?"): the time embedding is a learned constant, so the AdaLN shift / scale / gate and the distance weights w_h of every block
+            are learned constants; the noise level is left to be inferred from the noisy input (the diffuser, its preconditioning and the loss weights
+            are unchanged)
         peri_ln: the output of every sublayer of the DiT blocks normalised before its gate (Peri-LN, TypedDiTBlock): bounded updates
+        adaln: False: the simplified network without AdaLN and without any time input (TypedDiTBlock adaln; implies noise_conditioning False)
     """
 
     def __init__(self, c_a: Mult, c_s: Mult, c_t: int = 256, c_head_atom: Mult = None, c_head_token: Mult = None, no_heads_atom: int = 4,
                  no_heads_token: int = 16, no_blocks_atom: int = 3, no_blocks_dit: int = 12, c_product_atom: int = 16, c_product_token: int = 32,
                  hidden_align: Mult = None, rope_res: int = 9, rope_chain: int = 3, chain_codes: int = 16, centroid_length: float = 16.0,
-                 direction_length: float = 8.0, zero_gates: bool = True, peri_ln: bool = False) -> None:
+                 direction_length: float = 8.0, zero_gates: bool = True, peri_ln: bool = False, noise_conditioning: bool = True,
+                 adaln: bool = True) -> None:
         super().__init__()
         ma, ms = dict(c_a), dict(c_s)
         self.centroid_length = centroid_length
         sa, ss = {k: ma[k] for k in G.SCALAR_KINDS}, {k: ms[k] for k in G.SCALAR_KINDS}
         block = dict(c_t=c_t, rope_res=rope_res, rope_chain=rope_chain, direction_length=direction_length, chain_codes=chain_codes, hidden_align=hidden_align,
-                     zero_gates=zero_gates, peri_ln=peri_ln)
+                     zero_gates=zero_gates, peri_ln=peri_ln, adaln=adaln)
         atom = dict(mult=ma, no_heads=no_heads_atom, c_product=c_product_atom, c_head=c_head_atom, **block)
-        self.time_embedder = TimestepEmbeddings(c_t)
+        self.noise_conditioning = noise_conditioning and adaln
+        self.adaln = adaln
+        if not adaln:                                          # no time input at all: the blocks ignore t
+            pass
+        elif self.noise_conditioning:
+            self.time_embedder = TimestepEmbeddings(c_t)
+        else:                                                  # no noise input: one learned "time embedding" for every noise level
+            self.time_const = nn.Parameter(torch.zeros(c_t))
         self.linear_cond_a = NormLinear(sa, sa)                                                # the atom conditions (0e, 0o)
         self.linear_cond_s_to_a = NormLinear(ss, sa, bias=False)                               # + the token conditions broadcast to the atoms (PhysDock: s -> a)
         self.linear_noisy = TypedLinear({"0e": 2, "0o": 1, "1o": 6, "1e": 3}, ma, bias=False)               # the noisy sample and the reference conformer
@@ -173,7 +186,10 @@ class AllAtomDecoder(nn.Module):
         """-> the atom stream a, the positions of the atoms pos [B, Na, 3] and of the tokens centre_t [B, Nt, 3], the time embedding t, the template inputs"""
         b = x_in.shape[0]
         am = c["atom_mask"].to(x_in.dtype)
-        t = self.time_embedder(t_in)
+        if not self.adaln:
+            t = x_in.new_zeros(b, 1)                           # (unused by the blocks)
+        else:
+            t = self.time_embedder(t_in) if self.noise_conditioning else self.time_const.to(x_in.dtype).expand(b, -1)
         with torch.autocast(x_in.device.type, enabled=False):                                  # the geometry of the inputs in float32 (Kabsch: an SVD), under any autocast
             xg = pad_rows(x_in.to(torch.promote_types(x_in.dtype, torch.float32)).transpose(0, 1), am.shape[0]).transpose(0, 1) * GEOM * am[None, :, None]
             pos = (xg - xg.sum(1, keepdim=True) / am.sum()) * am[None, :, None]               # centred on the real atoms: translation-free

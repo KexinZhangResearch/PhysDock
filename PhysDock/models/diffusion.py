@@ -88,9 +88,13 @@ class Diffuser:
         return self.pred_x(decoder(batch, self.scale_input(z, t), self.noise_input(t), conds), z, t)
 
     @torch.no_grad()
-    def noising(self, x: torch.Tensor, atom_mask: torch.Tensor, num_samples: int):
-        """x: [N_atom, 3] clean, atom_mask: [N_atom] -> (z [S, N_atom, 3] noised + randomly rotated/shifted, t [S])"""
-        t = self.to_time(self.time_sampler((num_samples,), x.dtype, x.device))
+    def noising(self, x: torch.Tensor, atom_mask: torch.Tensor, num_samples: int, group_size: int = 1):
+        """x: [N_atom, 3] clean, atom_mask: [N_atom] -> (z [S, N_atom, 3] noised + randomly rotated/shifted, t [S]). group_size K > 1: the samples in
+        groups of K consecutive ones that share t (and differ in the noise e and the augmentation; best-of-K training, PhysDockLoss xm_k)"""
+        if num_samples % group_size:
+            raise ValueError(f"{num_samples} samples do not split into groups of {group_size}")
+        t = self.time_sampler((num_samples // group_size,), x.dtype, x.device).repeat_interleave(group_size)
+        t = self.to_time(t)
         x = x[None].repeat([num_samples, 1, 1])
         e = torch.normal(0, 1, size=x.shape, dtype=x.dtype, device=x.device)
         return centre_random_augmentation(self.diffuse(x, e, t), atom_mask, s=self.trans_scale), t
