@@ -94,7 +94,7 @@ def distogram_loss(p_distogram, x_gt, token_mask, token_to_pseudo_beta_atom, min
 
 
 class PhysDockLoss(nn.Module):
-    """Weighted sum of the loss terms; a non-finite term is logged and replaced by 0. Settings: configs/physdock/loss.yaml.
+    """Weighted sum of the loss terms; a non-finite term is left out of the sum (logged as it is). Settings: configs/physdock/loss.yaml.
 
     Args:
         sigma_data: data scale (Angstrom) of the normalised model outputs (for the Angstrom-based terms)
@@ -133,12 +133,19 @@ class PhysDockLoss(nn.Module):
         """
         total = 0.
         logs = {}
-        for name, loss in self.terms(outputs, batch).items():
-            if not torch.isfinite(loss):
-                logging.warning(f"{name} is not finite, skipped")
-                loss = torch.zeros_like(loss, requires_grad=True)
-            total = total + self.weights.get(name, 0.) * loss
+        terms = self.terms(outputs, batch)
+        # a non-finite term is dropped from the sum (no gradient: torch.where would still send 0 * nan = nan back through it); one host check for all
+        # the terms (the CPU waits for the GPU once per step)
+        finite = torch.isfinite(torch.stack([t.detach().float() for t in terms.values()])).tolist() if terms else []
+        for (name, loss), ok in zip(terms.items(), finite):
             logs[name] = loss.detach().clone()
+            if not ok:
+                logging.warning(f"{name} is not finite, skipped")
+                continue
+            total = total + self.weights.get(name, 0.) * loss
+        if not torch.is_tensor(total):                         # every term dropped: a zero loss outside the graph (the backward reaches no parameter)
+            device = next(iter(terms.values())).device if terms else None
+            total = torch.zeros((), device=device, requires_grad=True)
         logs["loss"] = total.detach().clone()
         return total, logs
 

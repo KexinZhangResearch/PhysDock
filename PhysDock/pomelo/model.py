@@ -57,10 +57,18 @@ class Pomelo(nn.Module):
             S = num_augmentation_sample
         """
         x_gt = batch["x_gt"] / self.sigma_data
-        conds = self.dit.condition(batch, self.diffusion_conditioning(batch))
+        conds = self.dit.condition(batch, self.encode(batch))
         z, t = self.diffuser.noising(x_gt, batch["atom_mask"], self.num_augmentation_sample)
         x_denoised = self.diffuser.denoise(self.dit, batch, z, t, conds)
         return {"x_gt": x_gt, "x_denoised": x_denoised, "x_hat": z, "t_hat": self.diffuser.noise_level(t), "stream_rms": self.stream_rms(conds)}
+
+    def encode(self, batch):
+        """the encoder in float32 (TF32 matmuls) under any autocast: it runs once per structure (a small share of the step), and its outputs are read by
+        every noisy sample, so their gradients are sums over the samples (measured: ~1e3, 1e4 times the gradients inside the DiT blocks; under float16 they
+        set the loss scale and the blocks underflowed; PhysDock.pomelo.decoders.full_precision)"""
+        with torch.autocast(batch["x_gt"].device.type, enabled=False):
+            return self.diffusion_conditioning({k: v.float() if torch.is_tensor(v) and v.is_floating_point() and v.dtype != torch.float64 else v
+                                                for k, v in batch.items()})
 
     @torch.no_grad()
     def stream_rms(self, conds) -> torch.Tensor:
@@ -81,9 +89,22 @@ class Pomelo(nn.Module):
         Returns:
             [num_sample, N_atom, 3] Angstrom
         """
-        conds = self.dit.condition(batch, self.diffusion_conditioning(batch))
+        conds = self.dit.condition(batch, self.encode(batch))
         x = self.diffuser.sample(self.dit, batch, conds, batch["atom_mask"], num_sample, steps)
         return x * self.sigma_data
+
+    # Muon (PhysDock.training.muon): the weight matrices that stay with AdamW
+    ADAMW_PREFIXES = ("diffusion_conditioning.linear_c.", "diffusion_conditioning.linear_target_feat.", "diffusion_conditioning.linear_key_res_feat.",
+                      "diffusion_conditioning.linear_flags_s.", "dit.linear_noisy.", "dit.linear_templ.",          # the input projections of raw features
+                      "dit.product_r.", "dit.linear_r.", "dit.linear_r_token.")                                    # the output heads (the 1o displacement)
+    ADAMW_SUFFIXES = ("attention.code_weight", "linear_dist.weight")                                               # per-head scalars of the logit terms
+
+    @staticmethod
+    def adamw_parameter(name: str, p: torch.Tensor) -> bool:
+        """True: this weight matrix is optimised by AdamW under Muon: the input projections of raw features (one-hot / flags / geometric inputs with a few
+        columns), the output heads, the per-head weights of the distance and chain terms, and any matrix with a side below 16 (no meaningful
+        orthogonalisation)"""
+        return name.startswith(Pomelo.ADAMW_PREFIXES) or name.endswith(Pomelo.ADAMW_SUFFIXES) or min(p.shape) < 16
 
     def blocks(self):
         """every TypedDiTBlock: atom DiT encoder, token DiT, atom DiT decoder"""

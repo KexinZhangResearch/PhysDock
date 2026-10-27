@@ -17,7 +17,14 @@ trainer:                          # lightning.pytorch.Trainer arguments
   num_sanity_val_steps: 0
   use_distributed_sampler: false  # the data module shards training (weighted) and validation over the ranks itself
 
-optim:                            # fused AdamW; linear warmup, a plateau, then a stepwise exponential decay (AlphaFoldLRScheduler)
+optim:                            # fused AdamW (or Muon + AdamW); linear warmup, a plateau, then a stepwise exponential decay (AlphaFoldLRScheduler)
+  optimizer: adamw                # adamw | muon: Muon for the weight matrices, AdamW for vectors / input projections / heads (PhysDock.training.muon),
+                                  # one lr: the Muon update is scaled to the RMS of an AdamW update (0.2 sqrt(max(m, n)))
+  muon:
+    momentum: 0.95
+    nesterov: true
+    ns_steps: 5                   # Newton-Schulz iterations (bfloat16)
+    update_scale: 0.2             # RMS of a Muon update / lr (0.2 ~ AdamW: the same lr and weight decay serve both)
   lr: null                        # null: derived from the batch size, lr = reference_lr * (batch / reference_batch) ** 0.5 (the square-root rule for Adam),
                                   # batch = nodes * GPUs per node * accumulate_grad_batches structures per optimiser step; a number is used as given
   reference_lr: 1.8e-3            # AlphaFold 3 (supplement 3.7.1): 1.8e-3 at a batch of 256 structures (each with 48 diffusion samples)

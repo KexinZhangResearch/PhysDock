@@ -15,6 +15,24 @@ from PhysDock.pomelo.primitives import geometry as G
 from PhysDock.pomelo.primitives.attentions import GlobalAttention
 from PhysDock.pomelo.primitives.irreps import Feats, GeometricProduct, Mult, TypedLinear, TypedNorm, add
 
+HIDDEN_RANGE = 64.0         # scaled_linear: the input brought to at most this in magnitude before a half-precision matrix product
+
+
+def scaled_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """F.linear(x, w) computed as F.linear(x / s, w) * s with s a power of two (no gradient) that brings max |x| to at most HIDDEN_RANGE: the same value and
+    gradient in exact arithmetic (a power-of-two scale is exact in every float format), but under float16 autocast neither the input (cast to float16)
+    nor the output of the product can overflow (65504) however large x grows; the output in float32. The hidden layer of the SwiGLU is quadratic in its
+    input (silu(w1 x) * w3 x): late in training it reached 1e5 in the last token blocks and the float16 product overflowed (every step skipped)."""
+    with torch.no_grad():
+        m = x.detach().abs().amax().float()
+        s = torch.exp2(torch.ceil(torch.log2(m.clamp(min=1e-30) / HIDDEN_RANGE))).clamp(min=1.0)
+    return _f32(F.linear(x / s.to(x.dtype), w)) * s.to(_f32(x).dtype)
+
+
+def _f32(x: torch.Tensor) -> torch.Tensor:
+    return x.to(torch.promote_types(x.dtype, torch.float32))
+
+
 W0, W_MAX_LOG = 0.05, math.log(40.0)   # the distance weight at the start, its largest value W0 * 40 = 2 (a logit of -2 at 1 unit, 4 Angstrom)
 
 
@@ -60,14 +78,20 @@ class TypedTransition(nn.Module):
         h = {}
         for k, bk in zip(self.hidden, b):
             u = F.linear(x[k], w1[k])
+            u, bk = _f32(u), _f32(bk)                                                   # (the hidden layer in at least float32: it is quadratic in the input)
             h[k] = F.silu(u) * bk if k == "0e" else G.scale(u, k, F.silu(bk), "0e")[0]
-        return {k: F.linear(h[k], w2[k]) for k in self.w2.weight}
+        return {k: scaled_linear(h[k], w2[k]) for k in self.w2.weight}
 
 
 class TypedDiTBlock(nn.Module):
     """s += products, s += attention, s += transition, each behind a typed AdaLN (PhysDock's AdaLayerNormZero): the stream normalised (TypedNorm without affine), scaled
     per channel by (1 + scale) (every kind: an even number keeps the kind), shifted on 0e only, the update multiplied per channel by a gate; scale, shift, gate and the weights
     w_h of the distance term are functions of the time embedding of the sample.
+
+    peri_ln (Peri-LN, Kim et al. 2025): the output of every sublayer normalised too, before the gate: s += gate * TypedNorm(update) (an RMS norm of every kind, a learned
+    gain per channel, 1 at the start). Without it the size of an update is unbounded: the readers of the stream all normalise, so its scale is a free direction of the
+    loss, and the AdaLN scale, the gate and the quadratic SwiGLU multiply (the update of the last token block reached 1e5, over the float16 range, after ~17k steps);
+    with it every update is |gate| x gain in size. The gate stays the zero-initialised control of AdaLN-Zero (the norm before it: a zero gate is a zero update).
 
     Args:
         mult: channels of every kind of the stream
@@ -77,10 +101,11 @@ class TypedDiTBlock(nn.Module):
         rope_res, rope_chain, direction_length, chain_codes, c_head: the attention (GlobalAttention)
         hidden_align: the hidden widths of the transition (TypedTransition align)
         zero_gates: the AdaLN gates start at 0 (AdaLN-Zero)
+        peri_ln: the output of every sublayer normalised before the gate (see above)
     """
 
     def __init__(self, mult: Mult, no_heads: int, c_t: int, c_product: int, rope_res: int, rope_chain: int, direction_length: float, chain_codes: int = 0,
-                 c_head: Mult = None, hidden_align: Mult = None, zero_gates: bool = True) -> None:
+                 c_head: Mult = None, hidden_align: Mult = None, zero_gates: bool = True, peri_ln: bool = False) -> None:
         super().__init__()
         self.mult = {k: c for k, c in mult.items() if c}
         self.product = GeometricProduct(self.mult, self.mult, c_product)
@@ -89,6 +114,7 @@ class TypedDiTBlock(nn.Module):
         self.transition = TypedTransition(self.mult, align=hidden_align)
         self.transition.norm = None
         self.norm = TypedNorm(self.mult, affine=False)
+        self.norm_out = nn.ModuleList([TypedNorm(self.mult, center_0e=False) for _ in range(3)]) if peri_ln else None   # product, attention, transition
         self.width = sum(self.mult.values())
         self.linear_mod = nn.Linear(c_t, 3 * (self.mult["0e"] + 2 * self.width))
         self.linear_dist = nn.Linear(c_t, no_heads)                                              # w_h(t) = W0 exp(linear_dist(t)) >= 0: local at small noise, global at large
@@ -119,7 +145,10 @@ class TypedDiTBlock(nn.Module):
             sc, ga = self._per_kind(sc), self._per_kind(ga)
             x = {k: G.scale(v, k, 1 + sc[k], "0e")[0] for k, v in self.norm(s).items()}
             x = {**x, "0e": x["0e"] + sh}
-            s = add(s, {k: G.scale(v, k, ga[k], "0e")[0] for k, v in update(x).items()})
+            u = update(x)
+            if self.norm_out is not None:
+                u = self.norm_out[i](u)
+            s = add(s, {k: G.scale(v, k, ga[k], "0e")[0] for k, v in u.items()})
         return s
 
 

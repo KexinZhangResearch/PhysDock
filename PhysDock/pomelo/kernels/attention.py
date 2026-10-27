@@ -630,10 +630,25 @@ def _setup_context(ctx, inputs, output):
     ctx.cw_dtype = code_weight.dtype if code_weight is not None else None
 
 
+DO_RANGE = 1.0              # half precision backward: max |do| brought to about this (a power of two) before the kernel
+
+
 def _backward(ctx, do, _dlse):
     q, k, v, o, lse, n_valid, pos, w, ids, code_weight = ctx.saved_tensors
     grad_w, grad_cw = ctx.needs_input_grad[5], ctx.needs_input_grad[7]
+    s = None
+    if ctx.mode >= MODES["bf16"]:
+        # every gradient is linear in do: do scaled by a power of two s (exact) so that max |do| ~ DO_RANGE, the gradients divided by s. The half precision
+        # operands of the kernel (do, and ds = p (do v - delta) cast for the dk / dq products: v holds the positions, ~20) then neither overflow nor
+        # underflow whatever the loss scale of the training (float16: the global scale reached 2^16 and ds overflowed)
+        m = do.detach().abs().amax().float()
+        s = torch.exp2(torch.round(torch.log2(DO_RANGE / m.clamp(min=1e-30)))).clamp(max=2.0 ** 100)
+        do = (do.float() * s).to(do.dtype)
     dq, dk, dv, gw, gcw = _attention_bwd(do, q, k, v, o, lse, n_valid, pos, w, ids, code_weight, ctx.scale, ctx.mode, grad_w, grad_cw)
+    if s is not None:
+        inv = 1.0 / s
+        dq, dk, dv = ((x.float() * inv).to(x.dtype) for x in (dq, dk, dv))
+        gw, gcw = gw * inv, gcw * inv
     return dq, dk, dv, None, None, gw if grad_w else None, None, gcw if grad_cw else None, None, None
 
 

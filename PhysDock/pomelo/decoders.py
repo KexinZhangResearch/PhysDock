@@ -36,6 +36,33 @@ from PhysDock.pomelo.primitives.transformers import TypedDiT
 GEOM = 4.0                      # the normalised coordinates (sigma_data = 16 Angstrom) times 4: positions in units of 4 Angstrom
 
 
+def _f32(h: Feats) -> Feats:
+    return {k: v.to(torch.promote_types(v.dtype, torch.float32)) for k, v in h.items()}
+
+
+class full_precision:
+    """the region in float32 (TF32 matmuls) under any autocast, its float inputs promoted. The parts of the decoder between the DiTs run here: they are the
+    per-structure condition projections (computed once, read by every noisy sample: their gradient is the sum over the samples) and the narrow projections
+    that write the residual streams directly (their output gradient is the gradient of the whole stream). Under float16 these gradients are 1e3 - 1e4 times
+    those inside the DiT blocks (measured: 60 / 39 against <= 0.2), more than one float16 loss scale can serve: the scale fell to ~1 by step 5000 and the
+    gradients of the blocks underflowed (relative error 13%, encoder 64%). They are a few % of the FLOPs."""
+
+    def __init__(self, device_type: str = "cuda") -> None:
+        self.ctx = torch.autocast(device_type, enabled=False)
+
+    def __enter__(self):
+        return self.ctx.__enter__()
+
+    def __exit__(self, *exc):
+        return self.ctx.__exit__(*exc)
+
+
+def _stream(h: Feats) -> Feats:
+    """the residual streams of the DiTs in at least float32 (under half autocast the linear layers give float16, and the stream of the token DiT grows past
+    the float16 range during training: the adds of the residual updates in float32; the matrix products still read float16)"""
+    return {k: v.to(torch.promote_types(v.dtype, torch.float32)) for k, v in h.items()}
+
+
 def pool_tokens(pool: torch.Tensor, h: Feats) -> Feats:
     """the mean over the real atoms of every token: pool [Nt, Na], h {kind: [B, Na, ...]} -> [B, Nt, ...]"""
     return {k: torch.einsum("ta,ba...->bt...", pool, v) for k, v in h.items()}
@@ -62,18 +89,19 @@ class AllAtomDecoder(nn.Module):
         centroid_length: the input vector x - centroid squashed at this length (units of 4 A)
         direction_length: the direction messages squashed at this length (units of 4 A)
         zero_gates: the AdaLN gates start at 0 (AdaLN-Zero, as PhysDock)
+        peri_ln: the output of every sublayer of the DiT blocks normalised before its gate (Peri-LN, TypedDiTBlock): bounded updates
     """
 
     def __init__(self, c_a: Mult, c_s: Mult, c_t: int = 256, c_head_atom: Mult = None, c_head_token: Mult = None, no_heads_atom: int = 4,
                  no_heads_token: int = 16, no_blocks_atom: int = 3, no_blocks_dit: int = 12, c_product_atom: int = 16, c_product_token: int = 32,
                  hidden_align: Mult = None, rope_res: int = 9, rope_chain: int = 3, chain_codes: int = 16, centroid_length: float = 16.0,
-                 direction_length: float = 8.0, zero_gates: bool = True) -> None:
+                 direction_length: float = 8.0, zero_gates: bool = True, peri_ln: bool = False) -> None:
         super().__init__()
         ma, ms = dict(c_a), dict(c_s)
         self.centroid_length = centroid_length
         sa, ss = {k: ma[k] for k in G.SCALAR_KINDS}, {k: ms[k] for k in G.SCALAR_KINDS}
         block = dict(c_t=c_t, rope_res=rope_res, rope_chain=rope_chain, direction_length=direction_length, chain_codes=chain_codes, hidden_align=hidden_align,
-                     zero_gates=zero_gates)
+                     zero_gates=zero_gates, peri_ln=peri_ln)
         atom = dict(mult=ma, no_heads=no_heads_atom, c_product=c_product_atom, c_head=c_head_atom, **block)
         self.time_embedder = TimestepEmbeddings(c_t)
         self.linear_cond_a = NormLinear(sa, sa)                                                # the atom conditions (0e, 0o)
@@ -152,17 +180,20 @@ class AllAtomDecoder(nn.Module):
             noisy = self.noisy_features(pos, c)
             centre_t = torch.einsum("ta,bac->btc", c["pool"], pos)
             templ = self.template_features(centre_t, c)
-        cond = add(self.linear_cond_a(c["a"]), {k: v[c["atom_to_token"]] for k, v in self.linear_cond_s_to_a(c["s"]).items()})
-        a = add(self.linear_noisy(noisy), broadcast(cond, b))
-        return a, pos, centre_t, t, templ
+        with full_precision(x_in.device.type):                                                   # (see full_precision)
+            cond = add(self.linear_cond_a(_f32(c["a"])), {k: v[c["atom_to_token"]] for k, v in self.linear_cond_s_to_a(_f32(c["s"])).items()})
+            a = add(self.linear_noisy(noisy), broadcast(cond, b))
+        return _stream(a), pos, centre_t, t, templ
 
     def to_tokens(self, a: Feats, templ: Feats, c: Dict[str, object]) -> Feats:
-        h = self.linear_downscale(self.norm_downscale(a))
-        s = pool_tokens(c["pool"], {**h, "0e": F.silu(h["0e"])})
-        return add(add(s, broadcast(self.linear_cond_s(c["s"]), a["0e"].shape[0])), self.linear_templ(templ))
+        with full_precision(a["0e"].device.type):
+            h = self.linear_downscale(self.norm_downscale(_f32(a)))
+            s = pool_tokens(c["pool"].to(torch.promote_types(c["pool"].dtype, torch.float32)), {**h, "0e": F.silu(h["0e"])})
+            return _stream(add(add(s, broadcast(self.linear_cond_s(_f32(c["s"])), a["0e"].shape[0])), self.linear_templ(_f32(templ))))
 
     def to_atoms(self, a: Feats, s: Feats, c: Dict[str, object]) -> Feats:
-        return add(a, {k: v[:, c["atom_to_token"]] for k, v in self.linear_upscale(s).items()})
+        with full_precision(a["0e"].device.type):
+            return add(_f32(a), {k: v[:, c["atom_to_token"]] for k, v in self.linear_upscale(_f32(s)).items()})
 
     def heads(self, a: Feats, s: Feats, c: Dict[str, object], na: int) -> torch.Tensor:
         am = c["atom_mask"].to(a["0e"].dtype)

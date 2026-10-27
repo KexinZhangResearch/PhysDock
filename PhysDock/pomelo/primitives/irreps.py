@@ -131,9 +131,10 @@ class TypedNorm(nn.Module):
     they share. There is no shift (a shift of an odd kind is forbidden; the following layers have the 0e bias). `eps_odd` (for 0o, 1o, 1e) is large on purpose: the odd features can be
     all zero (no structure yet), and the gradient of x / sqrt(mean(x^2) + eps) at 0 is 1 / sqrt(eps)."""
 
-    def __init__(self, mult: Mult, affine: bool = True, eps_0e: float = 1e-5, eps_odd: float = 1e-3) -> None:
+    def __init__(self, mult: Mult, affine: bool = True, eps_0e: float = 1e-5, eps_odd: float = 1e-3, center_0e: bool = True) -> None:
+        """center_0e: False: the 0e channels divided by their RMS only, not centred (an RMSNorm, as the other kinds)"""
         super().__init__()
-        self.eps_0e, self.eps_odd = eps_0e, eps_odd
+        self.eps_0e, self.eps_odd, self.center_0e = eps_0e, eps_odd, center_0e
         self.kinds = [k for k, c in mult.items() if c]
         self.weight = nn.ParameterDict({k: nn.Parameter(torch.ones(c)) for k, c in mult.items() if c}) if affine else None
 
@@ -143,7 +144,7 @@ class TypedNorm(nn.Module):
             dt = torch.promote_types(v.dtype, torch.float32)
             u = v.to(dt)
             if k == "0e":
-                u = u - u.mean(-1, keepdim=True)
+                u = u - u.mean(-1, keepdim=True) if self.center_0e else u
                 y = u * torch.rsqrt(u.square().mean(-1, keepdim=True) + self.eps_0e)
             elif k in G.SCALAR_KINDS:
                 y = u * torch.rsqrt(u.square().mean(-1, keepdim=True) + self.eps_odd)

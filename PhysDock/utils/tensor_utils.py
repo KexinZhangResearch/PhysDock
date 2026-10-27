@@ -159,6 +159,38 @@ def dgram_from_positions(pos: torch.Tensor, min_bin: float = 3.25, max_bin: floa
     return ((dgram > lower) * (dgram < upper)).type(dgram.dtype)
 
 
+class ProperProcrustes(torch.autograd.Function):
+    """H [..., 3, 3] -> the proper rotation U D Vh of H = U S Vh (D = diag(1, 1, sign det(U Vh))), the rotation of weighted Kabsch, with the exact gradient
+    in closed form: dR = U X Vh, X_ij = d_j (dA_ij - e_ij dA_ji) / (s_j + e_ij s_i), e_ij = d_i d_j, dA = U^T dH V. torch's SVD backward goes through 1 / (s_i^2 - s_j^2)
+    for U and V apart, infinite at two equal singular values (a symmetric configuration of the atoms) although R itself is smooth there: the 1 / (s_i - s_j)
+    of U and of V cancel in U D Vh. Here only s_j + e_ij s_i appears, 0 only for degenerate geometry (two vanishing singular values: collinear atoms,
+    or two equal ones with a reflection fixed by D, where R is not defined); it is kept at least PROCRUSTES_EPS (relative to s_1) in size."""
+
+    @staticmethod
+    def forward(ctx, H):
+        U, S, Vh = torch.linalg.svd(H)
+        d = torch.ones_like(S)
+        d[..., -1] = torch.where(torch.det(U @ Vh) < 0, -1.0, 1.0)
+        ctx.save_for_backward(U, S, Vh, d)
+        return (U * d[..., None, :]) @ Vh
+
+    @staticmethod
+    def backward(ctx, G):
+        U, S, Vh = ctx.saved_tensors[:3]
+        d = ctx.saved_tensors[3]
+        M = U.transpose(-1, -2) @ G @ Vh.transpose(-1, -2)                                   # dL/dX in the frame of the SVD
+        e = d[..., :, None] * d[..., None, :]                                                 # e_ab = d_a d_b
+        den = S[..., None, :] + e * S[..., :, None]                                           # s_b + e_ab s_a
+        floor = PROCRUSTES_EPS * S[..., :1, None].clamp(min=torch.finfo(S.dtype).tiny)
+        den = torch.where(den.abs() < floor, torch.where(den < 0, -floor, floor), den)
+        K = d[..., None, :] * (M - e * M.transpose(-1, -2)) / den                           # K_ab = d_b (M_ab - e_ab M_ba) / den_ab
+        K = K * (1 - torch.eye(3, dtype=K.dtype, device=K.device))
+        return U @ K @ Vh
+
+
+PROCRUSTES_EPS = 1e-6
+
+
 def weighted_rigid_align(x_pred: torch.Tensor, x_gt: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
     """Superpose x_gt onto every x_pred with weighted Kabsch (AF3 Alg. 28), in float32.
 
@@ -181,11 +213,5 @@ def weighted_rigid_align(x_pred: torch.Tensor, x_gt: torch.Tensor, weights: torc
         x_gt_hat = x_gt - mu_gt[..., None, :]
 
         H = torch.sum(torch.einsum("...ij,...ik->...ijk", x_gt_hat, x_pred_hat) * weights[..., None, :, None, None], dim=-3)
-        U, _, Vh = torch.linalg.svd(H)
-        F = torch.eye(3, device=H.device)
-        F[-1, -1] = -1
-        R = torch.matmul(U, Vh)
-        R_reflection = torch.matmul(U, F).matmul(Vh)
-        R = torch.where((torch.det(R) < 0)[..., None, None], R_reflection, R)
-        R = torch.transpose(R, -1, -2)
+        R = torch.transpose(ProperProcrustes.apply(H), -1, -2)
         return torch.einsum("...ij,...kj->...ki", R, x_gt_hat) + mu_pred[..., None, :]

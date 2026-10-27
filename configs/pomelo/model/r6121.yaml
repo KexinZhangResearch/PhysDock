@@ -44,26 +44,27 @@ decoder:                        # AllAtomDecoder: atom DiT -> pool to tokens -> 
   centroid_length: 16.0         # the input vector x - centroid squashed at this length (units of sigma_data_conformer)
   direction_length: 8.0         # the direction messages squashed at this length
   zero_gates: true              # the AdaLN gates start at 0 (AdaLN-Zero)
+  peri_ln: true                 # Peri-LN: the output of every sublayer normalised before its gate (bounded updates; without it the token stream outgrew float16)
 
 diffusion:
-  # EDM variance exploding (PhysDock.models.diffusion, as PhysDock): z = x + t * e on normalised coordinates; lengths and noise levels in units of sigma_data
-  type: edm_ve
+  # flow matching, as PhysDock2 (PhysDock.models.diffusion.LinearDiffuser): z = (1 - t) x + t e, the network predicts the velocity e - x (x = z - t v).
+  # The time comes from the noise-to-signal ratio s: ln(s) ~ N(mean, std^2) as EDM, t = s / (1 + s) (not a logit-normal t); the loss weights the x-space
+  # error by the EDM weight of s, (1 + s^2) / (3 s^2) (PhysDock.models.loss.edm_weight; in v-space (1 + s^2) / (3 (1 + s)^2) in [1/6, 1/3]): the same
+  # distribution of s, weight and error as EDM, so the losses compare directly. EDM: model=r6121_edm
+  type: linear
   trans_scale: ${div:1.0,${global.sigma_data}}  # random translation std of the training samples: 1 Angstrom
-  noise_conditioning: af3         # ln(t) / 4; legacy (released parameters): t_A * ln(t) / 4 (t_A = noise level in Angstrom)
-  legacy_noise_scale: ${global.sigma_data}      # t_A = legacy_noise_scale * t (noise level in Angstrom)
-  time_sampler:                   # training noise levels: ln(s) ~ N(mean, std^2)
+  time_sampler:                   # training noise-to-signal ratios: ln(s) ~ N(mean, std^2)
     mean: -1.2
     std: 1.5
     min_of: 1                     # > 1: the smallest of min_of draws (ablation: 2)
-  noise_schedule:                 # Karras schedule of the sampler; s_min 4e-3 as in the released code
-    s_min: 4.0e-3
+  noise_schedule:                 # the sampler's s grid (PhysDock2's linear: rho 1000, ~ log-uniform in s)
+    s_min: 4.0e-4
     s_max: 160.0
-    rho: 7.0
-  sampler:                        # AF3 Alg. 18
-    gamma_0: 0.8
-    gamma_min: ${div:1.0,${global.sigma_data}}    # no churn at noise levels <= 1 Angstrom
+    rho: 1000.0
+  sampler:                        # the probability-flow ODE (no churn, unit steps, no random translation), as PhysDock2's linear
+    gamma_0: 0.0
+    gamma_min: ${div:1.0,${global.sigma_data}}    # 1 Angstrom
     noise_scale: 1.003
-    step_scale: 1.5
+    step_scale: 1.0
     ode_step_scale: 1.0
-    trans_scale: ${div:1.0,${global.sigma_data}}  # random translation before every step: 1 Angstrom
-
+    trans_scale: 0.0

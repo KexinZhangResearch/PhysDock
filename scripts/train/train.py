@@ -24,7 +24,7 @@ os.environ.setdefault("PHYSDOCK_ROOT", str(ROOT))
 import hydra  # noqa: E402
 import torch  # noqa: E402
 import lightning.pytorch as L  # noqa: E402
-from lightning.pytorch.callbacks import TQDMProgressBar  # noqa: E402
+from lightning.pytorch.callbacks import ModelCheckpoint, TQDMProgressBar  # noqa: E402
 from lightning.pytorch.loggers import WandbLogger  # noqa: E402
 from omegaconf import DictConfig  # noqa: E402
 
@@ -45,17 +45,23 @@ class TextLog(L.Callback):
     def on_train_start(self, trainer, module) -> None:
         self.t0, self.start = time.time(), trainer.global_step
 
+    # the numbers stay on the device until a line is printed: a float() every step would wait for the GPU (the CPU then cannot queue the next step ahead)
     def on_before_optimizer_step(self, trainer, module, optimizer) -> None:
         grads = [p.grad for p in module.parameters() if p.grad is not None]
-        self.gnorm = float(torch.stack(torch._foreach_norm(grads)).norm()) if grads else float("nan")
+        self.gnorm = torch.stack(torch._foreach_norm(grads)).norm().float() if grads else None
 
     def on_train_batch_end(self, trainer, module, outputs, batch, batch_idx) -> None:
         m = trainer.callback_metrics
-        self.rows.append((float(m.get("train/x_mse", float("nan"))), float(m.get("train/smooth_lddt", float("nan"))), self.gnorm))
+        nan = torch.tensor(float("nan"), device=module.device)
+        val = lambda v: v.detach().float().reshape(()) if torch.is_tensor(v) else nan
+        self.rows.append(torch.stack([val(m.get("train/x_mse")), val(m.get("train/smooth_lddt")), self.gnorm if self.gnorm is not None else nan]))
+        self.rows = self.rows[-self.every:] if self.every else []
         step = trainer.global_step
         if self.every and step % self.every == 0 and trainer.is_global_zero:
-            h = torch.tensor(self.rows[-self.every:]).mean(0)
-            print(f"step {step} x_mse {h[0]:.4f} slddt {h[1]:.4f} gnorm(pre-clip) {h[2]:.1f}  {(time.time() - self.t0) / max(1, step - self.start):.2f} s/step", flush=True)
+            h = torch.stack(self.rows).mean(0).tolist()
+            scaler = getattr(trainer.precision_plugin, "scaler", None)
+            scale = f"  loss scale {scaler.get_scale():.0f}" if scaler is not None and scaler.is_enabled() else ""
+            print(f"step {step} x_mse {h[0]:.4f} slddt {h[1]:.4f} gnorm(pre-clip) {h[2]:.1f}  {(time.time() - self.t0) / max(1, step - self.start):.2f} s/step{scale}", flush=True)
 
 
 @hydra.main(config_path="../../configs", config_name="train_physdock", version_base="1.3")
@@ -77,7 +83,10 @@ def main(cfg: DictConfig) -> None:
     if cfg.network == "pomelo":                                  # its own blocks (no Stack), compiled per block
         if cfg.trainer.precision in ("16-mixed", "bf16-mixed") and module.model.kernel_backend != "triton":
             module.model.set_attention_backend("efficient", "efficient")      # half precision: the memory-efficient SDPA kernel (no [N, N] logits)
-        module.model.prepare_training(compile=cfg.compile, checkpoint_blocks=cfg.checkpoint_blocks, cuda_graphs=cfg.get("cuda_graphs", False))
+        cuda_graphs = cfg.get("cuda_graphs", False) and cfg.trainer.precision in ("16-mixed", "bf16-mixed")
+        if cfg.get("cuda_graphs", False) and not cuda_graphs:          # float32 (TF32): the capture of the backward graphs hung (minutes to never, torch 2.6)
+            print(f"[train] cuda_graphs off at precision {cfg.trainer.precision} (only with 16-mixed / bf16-mixed)", flush=True)
+        module.model.prepare_training(compile=cfg.compile, checkpoint_blocks=cfg.checkpoint_blocks, cuda_graphs=cuda_graphs)
         if cfg.compile:
             _compile_method(module.loss_fn, "terms")
     else:
@@ -104,6 +113,9 @@ def main(cfg: DictConfig) -> None:
         logger.log_hyperparams(to_dict(cfg))
     callbacks = [EMA(**to_dict(cfg.ema)), TQDMProgressBar(refresh_rate=cfg.progress_refresh), TextLog(cfg.get("text_log_every", 100)),
                  NewestCheckpoint(dirpath=ckpt_dir, filename="step_{step}", auto_insert_metric_name=False, **to_dict(cfg.checkpoint))]
+    if cfg.get("keep_checkpoint_every"):                            # also every N steps, all kept (a later divergence leaves a good one to restart from)
+        callbacks.append(ModelCheckpoint(dirpath=os.path.join(ckpt_dir, "kept"), filename="step_{step}", auto_insert_metric_name=False,
+                                         every_n_train_steps=cfg.keep_checkpoint_every, save_top_k=-1))
     trainer = L.Trainer(default_root_dir=cfg.output_dir, callbacks=callbacks, logger=logger, **to_dict(cfg.trainer))
     trainer.fit(module, datamodule=datamodule, ckpt_path=ckpt_path)
 

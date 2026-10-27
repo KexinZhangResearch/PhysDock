@@ -37,6 +37,10 @@ def _module_of(name: str) -> str:
     return ".".join(parts[:min(depth, len(parts) - 1)])
 
 
+HEALTH_EVERY = 100          # steps between the checks of on_train_batch_end
+SCALE_FLOOR = 1.0           # the smallest float16 loss scale
+
+
 class PhysDockLitModule(L.LightningModule):
     """
     Args:
@@ -91,6 +95,21 @@ class PhysDockLitModule(L.LightningModule):
         self.log_dict({f"train/rms_{n}": v for n, v in zip("asz", outputs["stream_rms"])}, batch_size=1)      # scale of the encoder streams
         self.log("train/lr", self.trainer.optimizers[0].param_groups[0]["lr"], batch_size=1)
         return loss
+
+    @torch.no_grad()
+    def on_train_batch_end(self, outputs, batch, batch_idx) -> None:
+        """every HEALTH_EVERY steps (one host synchronisation): stop at the first non-finite weight (the run is lost from there: better a restart from the
+        last checkpoint than hours on nan), and keep the float16 loss scale at least SCALE_FLOOR (a stretch of skipped steps halves it towards 0, after
+        which the scaled gradients are 0 and nothing can be learnt again)"""
+        if self.global_step == 0 or self.global_step % HEALTH_EVERY:
+            return
+        weights = [p for p in self.model.parameters()]
+        if not torch.isfinite(torch.stack(torch._foreach_norm(weights)).sum()):
+            raise RuntimeError(f"[train] step {self.global_step}: non-finite weights, stopping (restart from the last checkpoint)")
+        scaler = getattr(self.trainer.precision_plugin, "scaler", None)
+        if scaler is not None and scaler.is_enabled() and scaler.get_scale() < SCALE_FLOOR:
+            print(f"[train] step {self.global_step}: loss scale {scaler.get_scale():.3g} raised to {SCALE_FLOOR}", flush=True)
+            scaler.update(SCALE_FLOOR)
 
     @torch.no_grad()
     def on_before_optimizer_step(self, optimizer) -> None:
@@ -153,6 +172,8 @@ class PhysDockLitModule(L.LightningModule):
         if gradient_clip_algorithm not in (None, "norm"):
             raise ValueError(f"only norm clipping is supported, got {gradient_clip_algorithm!r}")
         norm = torch.nn.utils.clip_grad_norm_(self.parameters(), gradient_clip_val)
+        if self.trainer.precision == "16-mixed":              # a non-finite norm is an overflow of the loss scale: the GradScaler skips the step (no host check here)
+            return
         if not torch.isfinite(norm):          # a bad batch: skip the update (Adam leaves parameters without a gradient alone) instead of poisoning the weights
             optimizer.zero_grad(set_to_none=True)
             if self.trainer.precision == "16-mixed":          # an overflow of the loss scale: the GradScaler skips the step and lowers the scale
@@ -164,9 +185,23 @@ class PhysDockLitModule(L.LightningModule):
     def configure_optimizers(self):
         params = [p for p in self.model.parameters() if p.requires_grad]
         decay = self.optim.get("weight_decay", 0.0)
-        groups = [{"params": [p for p in params if p.ndim >= 2], "weight_decay": decay},        # weight matrices
-                  {"params": [p for p in params if p.ndim < 2], "weight_decay": 0.0}]           # biases, norm scales, other vectors
-        optimizer = torch.optim.AdamW(groups, lr=self.optim["lr"], betas=tuple(self.optim["betas"]), eps=self.optim["eps"],
-                                      fused=self.device.type == "cuda" and self.trainer.precision != "16-mixed")    # 16-mixed: Lightning unscales before clipping
+        kind = self.optim.get("optimizer", "adamw")
+        if kind == "muon":                      # Muon for the weight matrices, AdamW for the rest, one lr (PhysDock.training.muon)
+            from PhysDock.training.muon import MuonAdamW, split_parameters
+            mu = self.optim.get("muon", {})
+            groups = split_parameters(self.model, decay, getattr(self.model, "adamw_parameter", lambda n, p: min(p.shape) < 16))
+            optimizer = MuonAdamW(groups, lr=self.optim["lr"], betas=tuple(self.optim["betas"]), eps=self.optim["eps"], weight_decay=decay,
+                                  momentum=mu.get("momentum", 0.95), nesterov=mu.get("nesterov", True), ns_steps=mu.get("ns_steps", 5),
+                                  update_scale=mu.get("update_scale", 0.2))
+            n_muon = sum(p.numel() for p in groups[0]["params"])
+            print(f"[train] Muon: {len(groups[0]['params'])} matrices ({n_muon / 1e6:.1f}M), AdamW: {len(groups[1]['params']) + len(groups[2]['params'])} "
+                  f"tensors ({sum(p.numel() for g in groups[1:] for p in g['params']) / 1e6:.2f}M)", flush=True)
+        elif kind == "adamw":
+            groups = [{"params": [p for p in params if p.ndim >= 2], "weight_decay": decay},        # weight matrices
+                      {"params": [p for p in params if p.ndim < 2], "weight_decay": 0.0}]           # biases, norm scales, other vectors
+            optimizer = torch.optim.AdamW(groups, lr=self.optim["lr"], betas=tuple(self.optim["betas"]), eps=self.optim["eps"],
+                                          fused=self.device.type == "cuda" and self.trainer.precision != "16-mixed")    # 16-mixed: Lightning unscales before clipping
+        else:
+            raise ValueError(f"optim.optimizer must be adamw or muon, got {kind!r}")
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, af3_lr_lambda(**self.optim["scheduler"]))
         return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
