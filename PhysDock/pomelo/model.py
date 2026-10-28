@@ -103,7 +103,7 @@ class Pomelo(nn.Module):
 
     # Muon (PhysDock.training.muon): the weight matrices that stay with AdamW
     ADAMW_PREFIXES = ("diffusion_conditioning.linear_c.", "diffusion_conditioning.linear_target_feat.", "diffusion_conditioning.linear_key_res_feat.",
-                      "diffusion_conditioning.linear_flags_s.", "dit.linear_noisy.", "dit.linear_templ.",          # the input projections of raw features
+                      "diffusion_conditioning.linear_flags_s.", "diffusion_conditioning.linear_esm.", "dit.linear_noisy.", "dit.linear_templ.",          # the input projections of raw features
                       "dit.product_r.", "dit.linear_r.", "dit.linear_r_token.")                                    # the output heads (the 1o displacement)
     ADAMW_SUFFIXES = ("attention.code_weight", "linear_dist.weight")                                               # per-head scalars of the logit terms
 

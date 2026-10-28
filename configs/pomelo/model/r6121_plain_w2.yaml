@@ -1,0 +1,14 @@
+# r6121_plain with every channel of the atom and token streams doubled (the heads doubled, one head unchanged: 24 / 4 / 8 / 4), and the products of the
+# blocks doubled: the width scaling of the plain model (the comparison with r6121_plain_esm, the same data).
+defaults:
+  - r6121_plain
+  - _self_
+
+encoder:
+  c_a: {"0e": 192, "0o": 32, "1o": 64, "1e": 32}
+  c_s: {"0e": 768, "0o": 128, "1o": 256, "1e": 128}
+decoder:
+  no_heads_atom: 8
+  no_heads_token: 32
+  c_product_atom: 32
+  c_product_token: 64

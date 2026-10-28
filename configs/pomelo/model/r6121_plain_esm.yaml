@@ -1,0 +1,9 @@
+# r6121_plain with ESM2 (35M, esm2_t12_35M_UR50D) per-residue embeddings of the protein chains in the token conditions: the whole chain embedded once
+# (scripts/prepare/esm_embeddings.py, data/v1/esm2_t12_35M_UR50D), LayerNorm, a linear map into the token 0e. Needs features.esm_dir and val_features.esm_dir
+# (the run command of the pair: features.esm_dir=$PWD/data/v1/esm2_t12_35M_UR50D val_features.esm_dir=$PWD/data/v1/esm2_t12_35M_UR50D).
+defaults:
+  - r6121_plain
+  - _self_
+
+encoder:
+  esm_dim: 480

@@ -66,6 +66,8 @@ class FeatureConfig:
     use_sym_id: bool = True                     # False: sym_id is 0
     use_template: bool = True                   # False: no self-template (templ_mask 0, templ_feat 0), in training and at inference
     augment_ref_pos: bool = True                # False: the reference conformers in their library frame (SimpleFold), not rotated and shifted per conformer
+    esm_dir: Optional[str] = None               # per-residue protein language model embeddings <esm_dir>/<md5>.npy [L, D] (scripts/prepare/esm_embeddings.py) as the
+                                                # token feature esm_feat [Nt, D] (0 for every non-protein token); None: off
     train_pocket_type_atom_ratio: float = 0.5
     train_pocket_cutoff_ligand_min: float = 6.0
     train_pocket_cutoff_ligand_max: float = 12.0
@@ -146,6 +148,7 @@ class Chain:
     msa_all_seq: Optional[np.ndarray] = None                     # [rows_all, n] UniProt MSA (proteins)
     deletion_matrix_all_seq: Optional[np.ndarray] = None
     msa_species_identifiers_all_seq: Optional[np.ndarray] = None  # [rows_all]
+    esm: Optional[np.ndarray] = None        # [n, D] the ESM embeddings of the components (esm_dir; 0 for a ligand chain)
     asym_id: Optional[np.ndarray] = None    # [n], set by SystemFeaturizer._assembly
     sym_id: Optional[np.ndarray] = None
     entity_id: Optional[np.ndarray] = None
@@ -156,8 +159,9 @@ class Chain:
         self.x_gt = self.x_gt[atoms]
         self.atom_to_conformer_atom = self.atom_to_conformer_atom[atoms]
         for key in ("restype", "residue_index", "conformer_sizes", "key_res_feat", "is_pocket", "is_protein",
-                    "is_short_poly", "is_ligand", "asym_id", "sym_id", "entity_id"):
-            setattr(self, key, getattr(self, key)[keep])
+                    "is_short_poly", "is_ligand", "asym_id", "sym_id", "entity_id", "esm"):
+            if getattr(self, key) is not None:
+                setattr(self, key, getattr(self, key)[keep])
         self.ccds = [ccd for ccd, k in zip(self.ccds, keep) if k]
         for key in ("msa", "deletion_matrix", "msa_all_seq", "deletion_matrix_all_seq"):
             if getattr(self, key) is not None:
@@ -280,12 +284,18 @@ class SystemFeaturizer:
         if n == 0:
             return None
         chain_class = "ligand" if chain_id.isdigit() else "protein"
+        esm = None
         if chain_class == "protein":
             sequence = "".join(protein_letters_3to1_extended.get(ccd, "X") for ccd in ccds_in)
-            msa = self._load_msa(convert_md5_string(f"protein:{sequence}"), sequence, chain_id, path)
+            md5 = convert_md5_string(f"protein:{sequence}")
+            msa = self._load_msa(md5, sequence, chain_id, path)
+            if self.config.esm_dir is not None:
+                esm = self._load_esm(md5, n, chain_id, path)
         else:
             codes = np.array([[rc.standard_ccds.index(c) if c in rc.standard_ccds else 20 for c in ccds_in]] * 2, dtype=np.int8)
             msa = {"msa": codes, "deletion_matrix": np.zeros_like(codes)}
+            if self.config.esm_dir is not None:
+                esm = np.zeros([n, self._esm_dim()], dtype=np.float16)
 
         if "salt bridges" in label and use_key_res:
             key_res = np.stack([label["salt bridges"], label["pi-cation interactions"], label["hydrophobic interactions"],
@@ -347,7 +357,25 @@ class SystemFeaturizer:
             msa_all_seq=msa["msa_all_seq"][:, kept] if "msa_all_seq" in msa else None,
             deletion_matrix_all_seq=msa["deletion_matrix_all_seq"][:, kept] if "msa_all_seq" in msa else None,
             msa_species_identifiers_all_seq=msa.get("msa_species_identifiers_all_seq"),
+            esm=esm[kept] if esm is not None else None,
         )
+
+    def _load_esm(self, md5: str, n: int, chain_id: str, path: str) -> np.ndarray:
+        f = os.path.join(self.config.esm_dir, f"{md5}.npy")
+        if not os.path.exists(f):
+            raise FileNotFoundError(f"{path}: no ESM embedding {f} of chain {chain_id!r} (scripts/prepare/esm_embeddings.py)")
+        e = np.load(f)
+        if e.shape[0] != n:
+            raise ValueError(f"{path}: ESM embedding {f} has {e.shape[0]} rows for the {n} components of chain {chain_id!r}")
+        self._esm_width = e.shape[1]
+        return e
+
+    def _esm_dim(self) -> int:
+        """the width of the embeddings (from the first file of the directory, once)"""
+        if getattr(self, "_esm_width", None) is None:
+            first = next(f for f in os.listdir(self.config.esm_dir) if f.endswith(".npy") and not f.startswith("."))
+            self._esm_width = np.load(os.path.join(self.config.esm_dir, first), mmap_mode="r").shape[1]
+        return self._esm_width
 
     def _assembly(self, chains) -> dict:
         """Set asym_id / sym_id / entity_id (entity = same entity_key); returns {asym_id: chain_id}."""
@@ -452,6 +480,8 @@ class SystemFeaturizer:
         chain_ids = list(chains)
         keys = ("x_gt", "atom_to_conformer_atom", "residue_index", "conformer_sizes", "restype", "is_protein",
                 "is_short_poly", "is_ligand", "is_pocket", "key_res_feat")
+        if self.config.esm_dir is not None:
+            keys = keys + ("esm",)
         if len(chain_ids) == 1 and chains[chain_ids[0]].chain_class == "ligand":
             chain = chains[chain_ids[0]]
             raw = {k: getattr(chain, k) for k in keys + ("asym_id", "sym_id", "entity_id")}
@@ -519,6 +549,8 @@ class SystemFeaturizer:
         for key in ("is_protein", "is_short_poly", "is_ligand", "residue_index", "restype", "asym_id", "entity_id",
                     "sym_id", "deletion_mean", "profile", "is_pocket", "key_res_feat"):
             feats[key] = raw[key][token_to_conformer]
+        if "esm" in raw:                                                        # a ligand atom token: the 0 rows of its chain
+            feats["esm_feat"] = raw["esm"][token_to_conformer].astype(np.float32)
         feats["msa"] = raw["msa"][:, token_to_conformer]
         feats["deletion_matrix"] = raw["deletion_matrix"][:, token_to_conformer]
 
@@ -613,7 +645,7 @@ class SystemFeaturizer:
         if pad_token > 0:
             for k in _TOKEN_KEYS_1D:
                 t[k] = F.pad(t[k], [0, pad_token])
-            for k in ("target_feat", "msa_feat", "key_res_feat", "msa_feat_resampled"):
+            for k in ("target_feat", "msa_feat", "key_res_feat", "msa_feat_resampled", "esm_feat"):
                 if k in t:
                     t[k] = F.pad(t[k], [0, 0, 0, pad_token])
             t["token_bonds"] = F.pad(t["token_bonds"], [0, pad_token, 0, pad_token])

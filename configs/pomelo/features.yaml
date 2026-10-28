@@ -19,6 +19,7 @@ use_token_bonds: true           # false: token_bonds are 0
 use_sym_id: true                # false: sym_id is 0
 use_template: true              # false: no self-template (templ_mask 0, templ_feat 0), in training and at inference
 augment_ref_pos: true           # false: the reference conformers in their library frame (SimpleFold), not rotated and shifted per conformer
+esm_dir: null                   # ESM2 per-residue embeddings <esm_dir>/<md5>.npy (scripts/prepare/esm_embeddings.py) as esm_feat; null: off (set with model.encoder.esm_dim)
 # training only (random pocket / key-residue settings, crop and template augmentation)
 train_pocket_type_atom_ratio: 0.5
 train_pocket_cutoff_ligand_min: 6.0

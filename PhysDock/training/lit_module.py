@@ -64,9 +64,9 @@ class PhysDockLitModule(L.LightningModule):
             raise ValueError(f"grad_stats must be total, module or parameter, got {grad_stats!r}")
         self.save_hyperparameters(logger=False)         # the full run config is logged by scripts/train/train.py
         if network == "pomelo":
-            from PhysDock.pomelo.model_v2 import build_pomelo
+            from PhysDock.pomelo import Pomelo
             model = {k: v for k, v in model.items() if k not in RETIRED_POMELO_KEYS}         # (configs of earlier runs)
-            self.model = build_pomelo(**model)                                              # model.arch: v1 (Pomelo, default) or v2 (PomeloV2)
+            self.model = Pomelo(**model)
         elif network == "physdock":
             self.model = PhysDock(**model)
         else:
@@ -99,8 +99,6 @@ class PhysDockLitModule(L.LightningModule):
         self.log_dict({f"train/{k}": v for k, v in logs.items()}, batch_size=1)
         self.log_dict({f"train/rms_{n}": v for n, v in zip("asz", outputs["stream_rms"])}, batch_size=1)      # scale of the encoder streams
         self.log("train/lr", self.trainer.optimizers[0].param_groups[0]["lr"], batch_size=1)
-        if hasattr(self.model, "diagnostics"):                          # (PomeloV2: the steps of the loop encoder and their relative changes)
-            self.log_dict({f"train/{k}": v for k, v in self.model.diagnostics().items()}, batch_size=1)
         return loss
 
     @torch.no_grad()

@@ -82,10 +82,13 @@ class ConditionEncoder(nn.Module):
         rope_res, rope_chain: RoPE frequencies of the residue index / of the chain index
         chain_codes: size of the random orthonormal chain / entity codes (0: none)
         sigma_data_conformer: Angstrom: the scale of the reference conformers (the unit of the positions of the decoder)
+        esm_dim: the width of the protein language model embeddings (b["esm_feat"] [Nt, esm_dim], the featuriser's esm_dir; 0 for a non-protein token): their
+            LayerNorm (no affine) projected into the token 0e, the protein tokens only; 0: none
     """
 
     def __init__(self, c_a: Mult, c_s: Mult, ref_dim: int = 167, target_dim: int = 65, key_res_dim: int = 7, ligand_graph: bool = True, rwse_steps: int = 16,
-                 no_rounds_bond: int = 2, rope_res: int = 9, rope_chain: int = 3, chain_codes: int = 16, sigma_data_conformer: float = 4.0) -> None:
+                 no_rounds_bond: int = 2, rope_res: int = 9, rope_chain: int = 3, chain_codes: int = 16, sigma_data_conformer: float = 4.0,
+                 esm_dim: int = 0) -> None:
         super().__init__()
         self.atom_columns = atom_columns(ref_dim)
         self.rwse_steps, self.rope_res, self.rope_chain, self.chain_codes = rwse_steps, rope_res, rope_chain, chain_codes
@@ -98,6 +101,8 @@ class ConditionEncoder(nn.Module):
         self.linear_ao = nn.Linear(c_a["0o"], c_s["0o"], bias=False)
         self.linear_target_feat, self.linear_key_res_feat = nn.Linear(target_dim, c_s["0e"], bias=False), nn.Linear(key_res_dim, c_s["0e"], bias=False)
         self.linear_flags_s = nn.Linear(N_TOKEN_FLAGS, c_s["0e"], bias=False)
+        self.esm_dim = esm_dim
+        self.linear_esm = nn.Linear(esm_dim, c_s["0e"], bias=False) if esm_dim else None
 
     @staticmethod
     def template(b, tm: torch.Tensor):
@@ -157,6 +162,14 @@ class ConditionEncoder(nn.Module):
         a0o = v_ref[:, None] * self.linear_v(a0e)
         s0e = (self.linear_target_feat(b["target_feat"].to(dt)) + self.linear_key_res_feat(b["key_res_feat"].to(dt)) + self.linear_flags_s(flags_s)
                + pool @ F.silu(self.linear_a(a0e))) * tm[:, None]
+        if self.linear_esm is not None:                                                                # the language model embeddings of the protein tokens
+            if "esm_feat" not in b:
+                raise KeyError("encoder.esm_dim is set but the batch has no esm_feat (features.esm_dir / val_features.esm_dir)")
+            e = b["esm_feat"].to(dt)
+            if e.shape[-1] != self.esm_dim:
+                raise ValueError(f"esm_feat has {e.shape[-1]} channels, encoder.esm_dim is {self.esm_dim}")
+            prot = (b["is_protein"].to(dt) > 0).to(dt) * tm
+            s0e = s0e + self.linear_esm(F.layer_norm(e, (self.esm_dim,))) * prot[:, None]
         s0o = self.linear_ao(pool @ a0o)
         angles = rope_angles(res, chain, self.rope_res, self.rope_chain, dt)
         eye = torch.eye(nt, dtype=torch.bool, device=tm.device)
