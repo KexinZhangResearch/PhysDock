@@ -28,7 +28,7 @@ def compose(config_name: str, overrides=()) -> DictConfig:
 
 def model_config(name: str = "medium", overrides=(), family: str = "physdock") -> DictConfig:
     """configs/<family>/model/<name>.yaml, resolved in the training config of the family. PhysDock: "medium" (the current structure), "released" (the
-    structure of the released parameters); Pomelo (family="pomelo"): "r6121", "tiny". Overrides e.g. ["model.encoder.no_blocks_pairformer=8"]."""
+    structure of the released parameters); Pomelo (family="pomelo"): "base", "tiny". Overrides e.g. ["model.encoder.no_blocks_pairformer=8"]."""
     return compose(f"train_{family}", [f"model={name}", *overrides]).model
 
 

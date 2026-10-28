@@ -41,8 +41,6 @@ HEALTH_EVERY = 100          # steps between the checks of on_train_batch_end
 SCALE_FLOOR = 1.0           # the smallest float16 loss scale
 
 
-RETIRED_POMELO_KEYS = ("xm_select_k", "xm_select_chunk")   # removed options of the Pomelo model: ignored when an older run's config is loaded
-RETIRED_LOSS_KEYS = ("group_loss",)                     # removed options of PhysDockLoss (the GRPO-style group loss): ignored when an older run's config is loaded
 
 
 class PhysDockLitModule(L.LightningModule):
@@ -54,7 +52,7 @@ class PhysDockLitModule(L.LightningModule):
         init_from: optional checkpoint to start from (params.pt, Lightning or Uni-Core checkpoint)
         val: {num_samples, steps} of the validation sampling
         grad_stats: "total", "module" or "parameter" (see module docstring)
-        network: "physdock" (PhysDock.models.model.PhysDock), "pomelo" (PhysDock.pomelo.Pomelo) or "pomelo_v2" (PhysDock.pomelo.model_v2.PomeloV2, three scales), the same interface
+        network: "physdock" (PhysDock.models.model.PhysDock) or "pomelo" (PhysDock.pomelo.Pomelo, three scales), the same interface
     """
 
     def __init__(self, model: dict, loss: dict, optim: dict, init_from: str = None, val: dict = None,
@@ -65,18 +63,14 @@ class PhysDockLitModule(L.LightningModule):
         self.save_hyperparameters(logger=False)         # the full run config is logged by scripts/train/train.py
         if network == "pomelo":
             from PhysDock.pomelo import Pomelo
-            model = {k: v for k, v in model.items() if k not in RETIRED_POMELO_KEYS}         # (configs of earlier runs)
             self.model = Pomelo(**model)
-        elif network == "pomelo_v2":                                                       # three scales: atoms, fragments, conformers (features.multiscale)
-            from PhysDock.pomelo.model_v2 import PomeloV2
-            self.model = PomeloV2(**model)
         elif network == "physdock":
             self.model = PhysDock(**model)
         else:
             raise ValueError(f"network must be physdock or pomelo, got {network!r}")
         if init_from:
             self.model.load_state_dict(load_checkpoint_state_dict(init_from, mmap=False))
-        self.loss_fn = PhysDockLoss(**{k: v for k, v in loss.items() if k not in RETIRED_LOSS_KEYS})      # (configs of earlier runs)
+        self.loss_fn = PhysDockLoss(**loss)
         self.optim = optim
         self.val = val or {"num_samples": 5, "steps": 20}
         self.grad_stats = grad_stats

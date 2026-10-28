@@ -1,10 +1,9 @@
-"""The typed layers of Pomelo, bottom up (torch only).
+"""The typed layers of Pomelo, bottom up:
 
-geometry.py             the kinds of features ("0e", "0o", "1o", "1e"), their products (dot, cross, signed volume, scale), the O(3) checker, group means of a structure
-irreps.py               feature sets {kind: tensor}: TypedLinear, TypedNorm, NormLinear, Gate, GeometricProduct (the exchange between the kinds), and the helpers add / mask_rows
-attentions.py           GlobalAttention: the typed attention of a batch of noisy samples (one SDPA call), RoPE, the distance term and the direction messages
-alignment.py            proper Kabsch rotations of the reference conformers and of the template into the frame of a noisy sample
-relations.py            pair relations as single features: the bond graph of the ligands (RWSE, message passing), the chain / entity codes
-transformers.py         TypedTransition, TypedDiTBlock, TypedDiT
-timestep_embeddings.py  TimestepEmbeddings
+geometry.py   the kinds of features ("0e", "0o", "1o", "1e"), their products (dot, cross, signed volume, scale), squash, the O(3) checker
+irreps.py     feature sets {kind: tensor}: TypedLinear, TypedRMSNorm, NormLinear, the product terms, the names of the representations (atom_0e, frag_1o, ...)
+scatter.py    batched gathers and scatters between the scales and over the bonds (the structures [G, ...], the samples [S, ...], G = S or 1)
+alignment.py  batched proper Kabsch rotations of reference frames into the frame of a noisy sample
+attention.py  Attention: the typed attention (one fused projection q | k | v | gates; triton or SDPA), RoPE, the chain / entity codes
+blocks.py     GeometricProduct, Transition, Block (Peri-LN, plain), Stack
 """

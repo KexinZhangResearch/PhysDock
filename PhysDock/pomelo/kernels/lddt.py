@@ -56,11 +56,13 @@ def _pair_terms(X, XG, AM, CF, s64, oi, oj, N, cutoff, GRAD: tl.constexpr):
 
 
 @triton.jit
-def _lddt_fwd(X, XG, AM, CF, TL, OUT, N, cutoff, NPROG, NT, BI: tl.constexpr, BJ: tl.constexpr):
-    """OUT [S, NPROG, 4]: the sums of near eps, same eps, near, same of the rows of the program; TL [NPROG, 1 + NT]: the number of column tiles that can hold a
-    pair of the terms, then their indices (_tiles)"""
+def _lddt_fwd(X, XG, AM, CF, TL, OUT, N, cutoff, NPROG, NT, GS, BI: tl.constexpr, BJ: tl.constexpr):
+    """OUT [S, NPROG, 4]: the sums of near eps, same eps, near, same of the rows of the program; TL [G, NPROG, 1 + NT]: the number of column tiles that can hold
+    a pair of the terms, then their indices (_tiles); the ground truth of the sample: structure s GS (GS 0: one structure for every sample)"""
     s, pid = tl.program_id(0), tl.program_id(1)
     s64 = s.to(tl.int64)
+    g64 = s64 * GS
+    XG, AM, CF, TL = XG + g64 * N * 3, AM + g64 * N, CF + g64 * N, TL + g64 * NPROG * (1 + NT)
     oi = pid * BI + tl.arange(0, BI)
     a_ne = tl.zeros([BI], tl.float32)
     a_se = tl.zeros([BI], tl.float32)
@@ -82,10 +84,12 @@ def _lddt_fwd(X, XG, AM, CF, TL, OUT, N, cutoff, NPROG, NT, BI: tl.constexpr, BJ
 
 
 @triton.jit
-def _lddt_bwd(X, XG, AM, CF, TL, CO, DX, N, cutoff, NT, BI: tl.constexpr, BJ: tl.constexpr):
+def _lddt_bwd(X, XG, AM, CF, TL, CO, DX, N, cutoff, NPROG, NT, GS, BI: tl.constexpr, BJ: tl.constexpr):
     """CO [S, 2]: d loss / d (sum near eps), d loss / d (sum same eps) of every sample -> DX [S, N, 3]"""
     s, pid = tl.program_id(0), tl.program_id(1)
     s64 = s.to(tl.int64)
+    g64 = s64 * GS
+    XG, AM, CF, TL = XG + g64 * N * 3, AM + g64 * N, CF + g64 * N, TL + g64 * NPROG * (1 + NT)
     oi = pid * BI + tl.arange(0, BI)
     ca, cw = tl.load(CO + s64 * 2), tl.load(CO + s64 * 2 + 1)
     g0 = tl.zeros([BI], tl.float32)
@@ -107,76 +111,84 @@ def _lddt_bwd(X, XG, AM, CF, TL, CO, DX, N, cutoff, NT, BI: tl.constexpr, BJ: tl
 
 
 def _boxes(x_gt: torch.Tensor, real: torch.Tensor, conformer: torch.Tensor, tile: int):
-    """per tile of `tile` rows: the bounding box of the real atoms (lo, hi [T, 3]), the range of their conformer ids, whether there is one"""
-    n = x_gt.shape[0]
+    """per structure and tile of `tile` rows (x_gt [G, N, 3]): the bounding box of the real atoms (lo, hi [G, T, 3]), the range of their conformer ids, whether
+    there is one"""
+    g, n = x_gt.shape[:2]
     t = triton.cdiv(n, tile)
     pad = t * tile - n
-    r = torch.nn.functional.pad(real, (0, pad)).view(t, tile)
-    x = torch.nn.functional.pad(x_gt, (0, 0, 0, pad)).view(t, tile, 3)
-    cf = torch.nn.functional.pad(conformer, (0, pad)).view(t, tile)
+    r = torch.nn.functional.pad(real, (0, pad)).view(g, t, tile)
+    x = torch.nn.functional.pad(x_gt, (0, 0, 0, pad)).view(g, t, tile, 3)
+    cf = torch.nn.functional.pad(conformer, (0, pad)).view(g, t, tile)
     big = 1e30
-    return (torch.where(r[..., None], x, big).amin(1), torch.where(r[..., None], x, -big).amax(1), torch.where(r, cf, 2 ** 30).amin(1),
-            torch.where(r, cf, -2 ** 30).amax(1), r.any(1))
+    return (torch.where(r[..., None], x, big).amin(2), torch.where(r[..., None], x, -big).amax(2), torch.where(r, cf, 2 ** 30).amin(2),
+            torch.where(r, cf, -2 ** 30).amax(2), r.any(2))
 
 
 def _tiles(x_gt: torch.Tensor, atom_mask: torch.Tensor, conformer: torch.Tensor, cutoff: float) -> torch.Tensor:
-    """[T_i, 1 + T_j] int32: for every row tile (BLOCK_I rows), the number of column tiles (BLOCK_J) that can hold a pair closer than the cutoff in the ground
-    truth (the distance of the bounding boxes of the real atoms of the two tiles, plus a margin of 1e-3 A) or of one conformer (the ranges of the conformer
-    ids of the tiles overlap), then their indices. The ground truth is the same for every sample: computed once (torch ops, no synchronisation)"""
+    """[G, T_i, 1 + T_j] int32: for every structure and row tile (BLOCK_I rows), the number of column tiles (BLOCK_J) that can hold a pair closer than the cutoff
+    in the ground truth (the distance of the bounding boxes of the real atoms of the two tiles, plus a margin of 1e-3 A) or of one conformer (the ranges of the
+    conformer ids of the tiles overlap), then their indices. Torch ops on the device (no synchronisation)"""
     real = atom_mask > 0
     lo_i, hi_i, cl_i, ch_i, has_i = _boxes(x_gt, real, conformer, BLOCK_I)
     lo_j, hi_j, cl_j, ch_j, has_j = _boxes(x_gt, real, conformer, BLOCK_J)
-    gap = torch.maximum(lo_i[:, None] - hi_j[None], lo_j[None] - hi_i[:, None]).clamp(min=0)         # [T_i, T_j, 3]
+    gap = torch.maximum(lo_i[:, :, None] - hi_j[:, None], lo_j[:, None] - hi_i[:, :, None]).clamp(min=0)     # [G, T_i, T_j, 3]
     near = gap.square().sum(-1) < (cutoff + 1e-3) ** 2
-    same = (cl_i[:, None] <= ch_j[None]) & (cl_j[None] <= ch_i[:, None])
-    act = (near | same) & has_i[:, None] & has_j[None]
-    order = torch.sort((~act).to(torch.int8), dim=1, stable=True).indices.to(torch.int32)
-    return torch.cat([act.sum(1, keepdim=True).to(torch.int32), order], 1).contiguous()
+    same = (cl_i[:, :, None] <= ch_j[:, None]) & (cl_j[:, None] <= ch_i[:, :, None])
+    act = (near | same) & has_i[:, :, None] & has_j[:, None]
+    order = torch.sort((~act).to(torch.int8), dim=-1, stable=True).indices.to(torch.int32)
+    return torch.cat([act.sum(-1, keepdim=True).to(torch.int32), order], -1).contiguous()
 
 
-@torch.no_grad()
-def smooth_lddt_per_sample(x: torch.Tensor, x_gt: torch.Tensor, atom_mask: torch.Tensor, atom_to_conformer: torch.Tensor, max_clamp_distance: float = 15.):
-    """the two smooth lDDT terms of every sample, no gradient: x [S, N, 3] -> (all-pair loss [S], within-conformer loss [S]) (best-of-K selection)"""
-    x = x.float().contiguous()
-    x_gt, atom_mask = x_gt.float().contiguous(), atom_mask.float().contiguous()
-    conformer = atom_to_conformer.to(torch.int32).contiguous()
+def _structures(x: torch.Tensor, x_gt: torch.Tensor, atom_mask: torch.Tensor, conformer: torch.Tensor):
+    """the ground truth as [G, N, ...] (G = 1: one structure for every sample; G = S: one per sample)"""
+    if x_gt.dim() == 2:
+        x_gt, atom_mask, conformer = x_gt[None], atom_mask[None], conformer[None]
+    if x_gt.shape[0] not in (1, x.shape[0]):
+        raise ValueError(f"the ground truth of {x_gt.shape[0]} structures for {x.shape[0]} samples")
+    return x_gt.contiguous(), atom_mask.contiguous(), conformer.contiguous()
+
+
+def _launch(x, x_gt, atom_mask, conformer, cutoff, out, tiles, co=None, dx=None):
     S, N = x.shape[:2]
     nprog = triton.cdiv(N, BLOCK_I)
-    out = torch.empty(S, nprog, 4, device=x.device, dtype=torch.float32)
-    tiles = _tiles(x_gt, atom_mask, conformer, float(max_clamp_distance))
-    _lddt_fwd[(S, nprog)](x, x_gt, atom_mask, conformer, tiles, out, N, float(max_clamp_distance), nprog, tiles.shape[1] - 1, BI=BLOCK_I, BJ=BLOCK_J, num_warps=WARPS)
-    sums = out.sum(1)
-    per = sums[:, :2] / (1e-9 + sums[0, 2:])
-    return per[:, 0], per[:, 1]
+    gs = int(x_gt.shape[0] > 1)
+    if co is None:
+        _lddt_fwd[(S, nprog)](x, x_gt, atom_mask, conformer, tiles, out, N, cutoff, nprog, tiles.shape[-1] - 1, gs, BI=BLOCK_I, BJ=BLOCK_J, num_warps=WARPS)
+    else:
+        _lddt_bwd[(S, nprog)](x, x_gt, atom_mask, conformer, tiles, co, dx, N, cutoff, nprog, tiles.shape[-1] - 1, gs, BI=BLOCK_I, BJ=BLOCK_J, num_warps=WARPS)
+
+
+def _sums(x, x_gt, atom_mask, conformer, cutoff):
+    """-> the two terms of every sample [S, 2] and the pair counts of every structure [G, 2]"""
+    S, N = x.shape[:2]
+    out = torch.empty(S, triton.cdiv(N, BLOCK_I), 4, device=x.device, dtype=torch.float32)
+    _launch(x, x_gt, atom_mask, conformer, cutoff, out, _tiles(x_gt, atom_mask, conformer, cutoff))
+    sums = out.sum(1)                                                               # [S, 4]
+    cnt = (sums[:, 2:] if x_gt.shape[0] > 1 else sums[:1, 2:]).contiguous()          # (contiguous: the layout of the fake implementation)
+    return (sums[:, :2] / (1e-9 + cnt)).contiguous(), cnt
+
+
+def _grad(co, x, x_gt, atom_mask, conformer, cutoff):
+    dx = torch.empty_like(x)
+    _launch(x, x_gt, atom_mask, conformer, cutoff, None, _tiles(x_gt, atom_mask, conformer, cutoff), co.contiguous(), dx)
+    return dx
 
 
 @torch.library.custom_op("pomelo::smooth_lddt_fwd", mutates_args=())
 def _fwd_op(x: torch.Tensor, x_gt: torch.Tensor, atom_mask: torch.Tensor, conformer: torch.Tensor, cutoff: float) -> List[torch.Tensor]:
-    """-> [all, within] (scalars), the counts [2]"""
-    S, N = x.shape[:2]
-    nprog = triton.cdiv(N, BLOCK_I)
-    out = torch.empty(S, nprog, 4, device=x.device, dtype=torch.float32)
-    tiles = _tiles(x_gt, atom_mask, conformer, cutoff)
-    _lddt_fwd[(S, nprog)](x, x_gt, atom_mask, conformer, tiles, out, N, cutoff, nprog, tiles.shape[1] - 1, BI=BLOCK_I, BJ=BLOCK_J, num_warps=WARPS)
-    sums = out.sum(1)                                                               # [S, 4]
-    cnt = sums[0, 2:]
-    per = sums[:, :2] / (1e-9 + cnt)
-    return [per[:, 0].mean(), per[:, 1].mean(), cnt]
+    """-> the two terms of every sample [S, 2], the pair counts [G, 2]"""
+    per, cnt = _sums(x, x_gt, atom_mask, conformer, cutoff)
+    return [per, cnt]
 
 
 @_fwd_op.register_fake
 def _(x, x_gt, atom_mask, conformer, cutoff):
-    return [x.new_empty((), dtype=torch.float32), x.new_empty((), dtype=torch.float32), x.new_empty(2, dtype=torch.float32)]
+    return [x.new_empty(x.shape[0], 2, dtype=torch.float32), x.new_empty(x_gt.shape[0], 2, dtype=torch.float32)]
 
 
 @torch.library.custom_op("pomelo::smooth_lddt_bwd", mutates_args=())
 def _bwd_op(co: torch.Tensor, x: torch.Tensor, x_gt: torch.Tensor, atom_mask: torch.Tensor, conformer: torch.Tensor, cutoff: float) -> torch.Tensor:
-    S, N = x.shape[:2]
-    dx = torch.empty_like(x)
-    nprog = triton.cdiv(N, BLOCK_I)
-    tiles = _tiles(x_gt, atom_mask, conformer, cutoff)
-    _lddt_bwd[(S, nprog)](x, x_gt, atom_mask, conformer, tiles, co.contiguous(), dx, N, cutoff, tiles.shape[1] - 1, BI=BLOCK_I, BJ=BLOCK_J, num_warps=WARPS)
-    return dx
+    return _grad(co, x, x_gt, atom_mask, conformer, cutoff)
 
 
 @_bwd_op.register_fake
@@ -186,69 +198,31 @@ def _(co, x, x_gt, atom_mask, conformer, cutoff):
 
 def _setup(ctx, inputs, output):
     x, x_gt, atom_mask, conformer, cutoff = inputs
-    ctx.save_for_backward(x, x_gt, atom_mask, conformer, output[2])
+    ctx.save_for_backward(x, x_gt, atom_mask, conformer, output[1])
     ctx.cutoff = cutoff
 
 
 def _backward(ctx, grads):
-    g_all, g_within = grads[0], grads[1]
+    g = grads[0]                                                                    # [S, 2]: d loss / d (the terms of every sample)
     x, x_gt, atom_mask, conformer, cnt = ctx.saved_tensors
-    S = x.shape[0]
-    zero = torch.zeros((), device=x.device, dtype=torch.float32)
-    g_all = g_all if g_all is not None else zero
-    g_within = g_within if g_within is not None else zero
-    co = torch.stack([g_all / (1e-9 + cnt[0]), g_within / (1e-9 + cnt[1])]).expand(S, 2) / S          # d loss / d (the sums of every sample)
+    co = g / (1e-9 + cnt)                                                           # d loss / d (the sums of every sample)
     return _bwd_op(co, x, x_gt, atom_mask, conformer, ctx.cutoff), None, None, None, None
 
 
 _fwd_op.register_autograd(_backward, setup_context=_setup)
 
 
-@torch.library.custom_op("pomelo::smooth_lddt_per_sample_fwd", mutates_args=())
-def _fwd_ps_op(x: torch.Tensor, x_gt: torch.Tensor, atom_mask: torch.Tensor, conformer: torch.Tensor, cutoff: float) -> List[torch.Tensor]:
-    """-> the two terms of every sample [S, 2], the counts [2]"""
-    S, N = x.shape[:2]
-    nprog = triton.cdiv(N, BLOCK_I)
-    out = torch.empty(S, nprog, 4, device=x.device, dtype=torch.float32)
-    tiles = _tiles(x_gt, atom_mask, conformer, cutoff)
-    _lddt_fwd[(S, nprog)](x, x_gt, atom_mask, conformer, tiles, out, N, cutoff, nprog, tiles.shape[1] - 1, BI=BLOCK_I, BJ=BLOCK_J, num_warps=WARPS)
-    sums = out.sum(1)
-    cnt = sums[0, 2:]
-    return [sums[:, :2] / (1e-9 + cnt), cnt]
-
-
-@_fwd_ps_op.register_fake
-def _(x, x_gt, atom_mask, conformer, cutoff):
-    return [x.new_empty(x.shape[0], 2, dtype=torch.float32), x.new_empty(2, dtype=torch.float32)]
-
-
-def _ps_backward(ctx, grads):
-    g = grads[0]                                                                         # [S, 2]: d loss / d (the terms of every sample)
-    x, x_gt, atom_mask, conformer, cnt = ctx.saved_tensors
-    co = (g / (1e-9 + cnt)).contiguous()
-    return _bwd_op(co, x, x_gt, atom_mask, conformer, ctx.cutoff), None, None, None, None
-
-
-def _ps_setup(ctx, inputs, output):
-    x, x_gt, atom_mask, conformer, cutoff = inputs
-    ctx.save_for_backward(x, x_gt, atom_mask, conformer, output[1])
-    ctx.cutoff = cutoff
-
-
-_fwd_ps_op.register_autograd(_ps_backward, setup_context=_ps_setup)
-
-
 def smooth_lddt_samples(x_denoised: torch.Tensor, x_gt: torch.Tensor, atom_mask: torch.Tensor, atom_to_conformer: torch.Tensor, max_clamp_distance: float = 15.):
-    """the two smooth lDDT terms of every sample, with gradient: x [S, N, 3] -> (all-pair [S], within-conformer [S]); their means are smooth_lddt"""
+    """the two smooth lDDT terms of every sample, with gradient: x [S, N, 3], the ground truth x_gt [N, 3] / [G, N, 3] with atom_mask, atom_to_conformer [N] /
+    [G, N] (G = 1: one structure for every sample; G = S: every sample its own) -> (all-pair [S], within-conformer [S]); their means are smooth_lddt"""
     x = x_denoised.float().contiguous()
-    per = _fwd_ps_op(x, x_gt.detach().float().contiguous(), atom_mask.detach().float().contiguous(), atom_to_conformer.to(torch.int32).contiguous(),
-                     float(max_clamp_distance))[0]
+    x_gt, atom_mask, conformer = _structures(x, x_gt.detach().float(), atom_mask.detach().float(), atom_to_conformer.to(torch.int32))
+    per = _fwd_op(x, x_gt, atom_mask, conformer, float(max_clamp_distance))[0]
     return per[:, 0], per[:, 1]
 
 
 def smooth_lddt(x_denoised: torch.Tensor, x_gt: torch.Tensor, atom_mask: torch.Tensor, atom_to_conformer: torch.Tensor, max_clamp_distance: float = 15.):
-    """PhysDock.models.loss.smooth_lddt (the same arguments and values; x_denoised gets the gradient): (all-pair loss, within-conformer loss)"""
-    x = x_denoised.float().contiguous()
-    out = _fwd_op(x, x_gt.detach().float().contiguous(), atom_mask.detach().float().contiguous(), atom_to_conformer.to(torch.int32).contiguous(),
-                  float(max_clamp_distance))
-    return out[0], out[1]
+    """PhysDock.models.loss.smooth_lddt (the same arguments and values; x_denoised gets the gradient; the ground truth also one per sample, [S, N, ...]):
+    (all-pair loss, within-conformer loss), the means over the samples"""
+    a, w = smooth_lddt_samples(x_denoised, x_gt, atom_mask, atom_to_conformer, max_clamp_distance)
+    return a.mean(), w.mean()

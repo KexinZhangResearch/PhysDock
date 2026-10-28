@@ -15,5 +15,4 @@ distogram:
   max_bin: 50.75
   no_bins: ${global.distogram_bins}
 lddt_backend: triton            # smooth lDDT by the Triton kernels of PhysDock.pomelo.kernels.lddt (the same terms; 7.8 -> 2.4 ms per step)
-xm_k: ${model.xm_k}                # the group size of the model's noising (model.xm_k); 1: no group loss
 adaptive_weight: false          # EDM2's learned per-noise-level loss weight (PhysDock.models.loss.AdaptiveLossWeight); true: on

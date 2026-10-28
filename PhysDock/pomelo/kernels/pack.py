@@ -62,9 +62,10 @@ def _kind_offsets(r64, comp, ch, H: tl.constexpr, R: tl.constexpr, W: tl.constex
 
 @triton.jit
 def _gather(P0, P1, P2, P3, r64, rm, comp, ch, is0, is1, is2, is3, H: tl.constexpr, D0: tl.constexpr, D1: tl.constexpr, D2: tl.constexpr, D3: tl.constexpr,
-            t: tl.constexpr, VPOS: tl.constexpr):
-    """[BLOCK, H, PD] float32: the columns of q (t 0), k (1) or v (2) of every head from the projections P_k [M, (3,) 3 H d_k (- H)] (0 at the positions of v)"""
-    W0: tl.constexpr = 3 * H * D0
+            t: tl.constexpr, VPOS: tl.constexpr, S0: tl.constexpr):
+    """[BLOCK, H, PD] float32: the columns of q (t 0), k (1) or v (2) of every head from the projections P_k [M, (3,) 3 H d_k (- H)] (0 at the positions of v);
+    P0 rows S0 wide (the q | k | v of the 0e first, then the gates of the attention: one projection)"""
+    W0: tl.constexpr = S0
     W1: tl.constexpr = 3 * H * D1
     W2: tl.constexpr = 3 * H * D2 - (H if VPOS else 0)
     W3: tl.constexpr = 3 * H * D3
@@ -81,9 +82,9 @@ def _gather(P0, P1, P2, P3, r64, rm, comp, ch, is0, is1, is2, is3, H: tl.constex
 
 @triton.jit
 def _scatter(P0, P1, P2, P3, r64, rm, comp, ch, is0, is1, is2, is3, x, H: tl.constexpr, D0: tl.constexpr, D1: tl.constexpr, D2: tl.constexpr, D3: tl.constexpr,
-             t: tl.constexpr, VPOS: tl.constexpr):
+             t: tl.constexpr, VPOS: tl.constexpr, S0: tl.constexpr):
     """the transpose of _gather: x [BLOCK, H, PD] into the columns of q / k / v of the projections (not the positions of v)"""
-    W0: tl.constexpr = 3 * H * D0
+    W0: tl.constexpr = S0
     W1: tl.constexpr = 3 * H * D1
     W2: tl.constexpr = 3 * H * D2 - (H if VPOS else 0)
     W3: tl.constexpr = 3 * H * D3
@@ -124,8 +125,9 @@ def _norms(x, isS, isV, eps, D0: tl.constexpr, D1: tl.constexpr, D2: tl.constexp
 
 # ------------------------------------------------------------------------------------------------------------------------------------------- qkv pack
 @triton.jit
-def _pack_fwd(P0, P1, P2, P3, POS, ANG, QW, KW, Q, K, V, M, N, eps, H: tl.constexpr,
-              D0: tl.constexpr, D1: tl.constexpr, D2: tl.constexpr, D3: tl.constexpr, PD: tl.constexpr, F: tl.constexpr, VPOS: tl.constexpr, BLOCK: tl.constexpr):
+def _pack_fwd(P0, P1, P2, P3, POS, ANG, QW, KW, Q, K, V, M, N, eps, GS, H: tl.constexpr,
+              D0: tl.constexpr, D1: tl.constexpr, D2: tl.constexpr, D3: tl.constexpr, PD: tl.constexpr, F: tl.constexpr, VPOS: tl.constexpr, BLOCK: tl.constexpr,
+              S0: tl.constexpr):
     """QW / KW: the q / k norm scales of the kinds concatenated [d0 + d1 + d2 + d3]. Every head of a row is one [PD] vector: gathered from the projections,
     normalised, rotated (RoPE) and written as one contiguous row of q / k / v"""
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -138,12 +140,12 @@ def _pack_fwd(P0, P1, P2, P3, POS, ANG, QW, KW, Q, K, V, M, N, eps, H: tl.conste
     hrow = _hrows(b, n, N, H, D, PD)
     sm = rm[:, None, None] & (c < D)[None, None, :]
     widx = _koff(is1, is2, is3, D0, D1, D2) + ch
-    W0: tl.constexpr = 3 * H * D0
+    W0: tl.constexpr = S0
     if F > 0:
-        ac, asn, sgn = _angles(ANG, n, rm, c, F)
+        ac, asn, sgn = _angles(ANG, b * GS * N + n, rm, c, F)                         # (GS 1: the angles of the structure of every sample)
         rot = (c < 2 * F)[None, None, :]
     for t in tl.static_range(3):
-        x = _gather(P0, P1, P2, P3, r64, rm, comp, ch, is0, is1, is2, is3, H, D0, D1, D2, D3, t, VPOS)
+        x = _gather(P0, P1, P2, P3, r64, rm, comp, ch, is0, is1, is2, is3, H, D0, D1, D2, D3, t, VPOS, S0)
         if t < 2:
             NW = QW if t == 0 else KW
             r, _, _ = _norms(x, isS, isV, eps, D0, D1, D2, D3)
@@ -160,8 +162,9 @@ def _pack_fwd(P0, P1, P2, P3, POS, ANG, QW, KW, Q, K, V, M, N, eps, H: tl.conste
 
 
 @triton.jit
-def _pack_bwd(P0, P1, P2, P3, ANG, QW, KW, DQ, DK, DV, DP0, DP1, DP2, DP3, DQW, DKW, M, N, eps, H: tl.constexpr,
-              D0: tl.constexpr, D1: tl.constexpr, D2: tl.constexpr, D3: tl.constexpr, PD: tl.constexpr, F: tl.constexpr, VPOS: tl.constexpr, BLOCK: tl.constexpr):
+def _pack_bwd(P0, P1, P2, P3, ANG, QW, KW, DQ, DK, DV, DP0, DP1, DP2, DP3, DQW, DKW, M, N, eps, GS, H: tl.constexpr,
+              D0: tl.constexpr, D1: tl.constexpr, D2: tl.constexpr, D3: tl.constexpr, PD: tl.constexpr, F: tl.constexpr, VPOS: tl.constexpr, BLOCK: tl.constexpr,
+              S0: tl.constexpr):
     """dq, dk, dv [B, H, N, D] -> d(projections) DP_k (the layout of P_k) and the partial gradients of the norm scales per column DQW / DKW [programs, PD]"""
     pid = tl.program_id(0)
     rows = pid * BLOCK + tl.arange(0, BLOCK)
@@ -175,7 +178,7 @@ def _pack_bwd(P0, P1, P2, P3, ANG, QW, KW, DQ, DK, DV, DP0, DP1, DP2, DP3, DQW, 
     sm = rm[:, None, None] & (c < D)[None, None, :]
     widx = _koff(is1, is2, is3, D0, D1, D2) + ch
     if F > 0:
-        ac, asn, sgn = _angles(ANG, n, rm, c, F)
+        ac, asn, sgn = _angles(ANG, b * GS * N + n, rm, c, F)
         rot = (c < 2 * F)[None, None, :]
         hpart = _hrows(b, n, N, H, D, PD) ^ 1                                            # the partner columns c ^ 1 of the rows
     for t in tl.static_range(3):
@@ -184,7 +187,7 @@ def _pack_bwd(P0, P1, P2, P3, ANG, QW, KW, DQ, DK, DV, DP0, DP1, DP2, DP3, DQW, 
         if t < 2:
             NW = QW if t == 0 else KW
             DW = DQW if t == 0 else DKW
-            x = _gather(P0, P1, P2, P3, r64, rm, comp, ch, is0, is1, is2, is3, H, D0, D1, D2, D3, t, VPOS)
+            x = _gather(P0, P1, P2, P3, r64, rm, comp, ch, is0, is1, is2, is3, H, D0, D1, D2, D3, t, VPOS, S0)
             r, rs, rv = _norms(x, isS, isV, eps, D0, D1, D2, D3)
             if F > 0:                                                                     # the transpose of the RoPE: the gradient of the normalised channels
                 gp = tl.load(src + hpart, mask=rm[:, None, None] & rot, other=0.0).to(tl.float32)
@@ -197,7 +200,7 @@ def _pack_bwd(P0, P1, P2, P3, ANG, QW, KW, DQ, DK, DV, DP0, DP1, DP2, DP3, DQW, 
             ss = tl.sum(tl.where(isS[None, None, :], gx, 0.0), 2) * rs * rs * rs / (D0 + D1)
             sv = tl.sum(tl.where(isV[None, None, :], gx, 0.0), 2) * rv * rv * rv / (3 * (D2 + D3))
             g = g * r - x * tl.where(isS[None, None, :], ss[:, :, None], sv[:, :, None])
-        _scatter(DP0, DP1, DP2, DP3, r64, rm, comp, ch, is0, is1, is2, is3, g, H, D0, D1, D2, D3, t, VPOS)
+        _scatter(DP0, DP1, DP2, DP3, r64, rm, comp, ch, is0, is1, is2, is3, g, H, D0, D1, D2, D3, t, VPOS, S0)
 
 
 # ------------------------------------------------------------------------------------------------------------------------------------------- out unpack
@@ -248,7 +251,7 @@ def _gate(G, r64, GW: tl.constexpr, base: tl.constexpr, H: tl.constexpr, PD: tl.
 
 @triton.jit
 def _unpack_fwd(O, G, POS, Y0, Y1, Y2, Y3, M, N, length, H: tl.constexpr, D0: tl.constexpr, D1: tl.constexpr, D2: tl.constexpr, D3: tl.constexpr,
-                PD0: tl.constexpr, PD1: tl.constexpr, PD2: tl.constexpr, PD3: tl.constexpr, VPOS: tl.constexpr, BLOCK: tl.constexpr):
+                PD0: tl.constexpr, PD1: tl.constexpr, PD2: tl.constexpr, PD3: tl.constexpr, VPOS: tl.constexpr, BLOCK: tl.constexpr, GR: tl.constexpr):
     """o [B, H, N, D], gate logits G [M, H (d0 + d1 + d2 + d3)] (the kinds in order, head h: h d_k ..; the sigmoid taken here) -> Y_k [M, (3,) H d_k]"""
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     rm = rows < M
@@ -262,8 +265,8 @@ def _unpack_fwd(O, G, POS, Y0, Y1, Y2, Y3, M, N, length, H: tl.constexpr, D0: tl
     c2, k2 = _cols(H, PD2, D2)
     c3, k3 = _cols(H, PD3, D3)
     oc2 = tl.arange(0, PD2)
-    ga0, ga1 = _gate(G, r64, GW, 0, H, PD0, D0, rm), _gate(G, r64, GW, H * D0, H, PD1, D1, rm)
-    ga2, ga3 = _gate(G, r64, GW, H * (D0 + D1), H, PD2, D2, rm), _gate(G, r64, GW, H * (D0 + D1 + D2), H, PD3, D3, rm)
+    ga0, ga1 = _gate(G, r64, GR, 0, H, PD0, D0, rm), _gate(G, r64, GR, H * D0, H, PD1, D1, rm)               # (G: rows GR wide)
+    ga2, ga3 = _gate(G, r64, GR, H * (D0 + D1), H, PD2, D2, rm), _gate(G, r64, GR, H * (D0 + D1 + D2), H, PD3, D3, rm)
     _st3(Y0, r64, 0, 1, H * D0, 0, c0, k0, rm, _ldh3(O, hoff, 0, PD0, D0, rm) * ga0)
     _st3(Y1, r64, 0, 1, H * D1, 0, c1, k1, rm, _ldh3(O, hoff, D0, PD1, D1, rm) * ga1)
     xa, xb, xc = _ldh3(O, hoff, D0 + D1, PD2, D2, rm), _ldh3(O, hoff, D0 + D1 + D2, PD2, D2, rm), _ldh3(O, hoff, D0 + D1 + 2 * D2, PD2, D2, rm)
@@ -286,7 +289,8 @@ def _unpack_fwd(O, G, POS, Y0, Y1, Y2, Y3, M, N, length, H: tl.constexpr, D0: tl
 
 @triton.jit
 def _unpack_bwd(O, G, POS, DY0, DY1, DY2, DY3, DO, DG, M, N, length, H: tl.constexpr, D0: tl.constexpr, D1: tl.constexpr, D2: tl.constexpr,
-                D3: tl.constexpr, PD0: tl.constexpr, PD1: tl.constexpr, PD2: tl.constexpr, PD3: tl.constexpr, VPOS: tl.constexpr, BLOCK: tl.constexpr):
+                D3: tl.constexpr, PD0: tl.constexpr, PD1: tl.constexpr, PD2: tl.constexpr, PD3: tl.constexpr, VPOS: tl.constexpr, BLOCK: tl.constexpr,
+                GR: tl.constexpr):
     """dY_k -> do [B, H, N, D] (the layout of o), d(gate logits) [M, GW]"""
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     rm = rows < M
@@ -300,8 +304,8 @@ def _unpack_bwd(O, G, POS, DY0, DY1, DY2, DY3, DO, DG, M, N, length, H: tl.const
     c2, k2 = _cols(H, PD2, D2)
     c3, k3 = _cols(H, PD3, D3)
     oc2 = tl.arange(0, PD2)
-    ga0, ga1 = _gate(G, r64, GW, 0, H, PD0, D0, rm), _gate(G, r64, GW, H * D0, H, PD1, D1, rm)
-    ga2, ga3 = _gate(G, r64, GW, H * (D0 + D1), H, PD2, D2, rm), _gate(G, r64, GW, H * (D0 + D1 + D2), H, PD3, D3, rm)
+    ga0, ga1 = _gate(G, r64, GR, 0, H, PD0, D0, rm), _gate(G, r64, GR, H * D0, H, PD1, D1, rm)               # (G: rows GR wide)
+    ga2, ga3 = _gate(G, r64, GR, H * (D0 + D1), H, PD2, D2, rm), _gate(G, r64, GR, H * (D0 + D1 + D2), H, PD3, D3, rm)
     # scalars
     dy0, x0 = _ld3(DY0, r64, 0, 1, H * D0, 0, c0, k0, rm), _ldh3(O, hoff, 0, PD0, D0, rm)
     _sth3(DO, hoff, 0, PD0, D0, rm, dy0 * ga0)
@@ -388,8 +392,8 @@ def _pack_fwd_op(p0: torch.Tensor, p1: torch.Tensor, p2: torch.Tensor, p3: torch
     q, k, v = (torch.empty(B, H, N, D, device=p0.device, dtype=p1.dtype) for _ in range(3))     # the matmul dtype (p0: float32 with the bias)
     M = B * N
     grid, bl = _launch(M, H, dims)
-    _pack_fwd[grid](p0, p1, p2, p3, pos, angles, qw, kw, q, k, v, M, N, eps, H=H, D0=d0, D1=d1, D2=d2, D3=d3, **_padded(dims), F=angles.shape[-1],
-                    VPOS=vpos, BLOCK=bl, num_warps=WARPS)
+    _pack_fwd[grid](p0, p1, p2, p3, pos, angles, qw, kw, q, k, v, M, N, eps, int(angles.shape[0] > 1), H=H, D0=d0, D1=d1, D2=d2, D3=d3, **_padded(dims),
+                    F=angles.shape[-1], VPOS=vpos, BLOCK=bl, S0=p0.stride(0), num_warps=WARPS)
     return [q, k, v]
 
 
@@ -406,12 +410,14 @@ def _pack_bwd_op(dq: torch.Tensor, dk: torch.Tensor, dv: torch.Tensor, p0: torch
     M = p0.shape[0]
     dq, dk, dv = (x.contiguous() for x in (dq, dk, dv))
     dps = [torch.empty_like(p) for p in (p0, p1, p2, p3)]
+    if p0.shape[1] > 3 * H * d0:                                                                 # the gate columns of a fused projection: no gradient from here
+        dps[0][:, 3 * H * d0:] = 0
     grid, bl = _launch(M, H, dims)
     pd = _padded(dims)["PD"]
     dqw = torch.empty(grid[0], pd, device=p0.device, dtype=torch.float32)                      # per program and column
     dkw = torch.empty_like(dqw)
-    _pack_bwd[grid](p0, p1, p2, p3, angles, qw, kw, dq, dk, dv, *dps, dqw, dkw, M, N, eps, H=H, D0=d0, D1=d1, D2=d2, D3=d3, **_padded(dims), F=angles.shape[-1],
-                    VPOS=vpos, BLOCK=bl, num_warps=WARPS)
+    _pack_bwd[grid](p0, p1, p2, p3, angles, qw, kw, dq, dk, dv, *dps, dqw, dkw, M, N, eps, int(angles.shape[0] > 1), H=H, D0=d0, D1=d1, D2=d2, D3=d3,
+                    **_padded(dims), F=angles.shape[-1], VPOS=vpos, BLOCK=bl, S0=p0.stride(0), num_warps=WARPS)
     idx = _scale_columns(dims, p0.device)
     w = d0 + d1 + d2 + d3
     return dps + [torch.zeros(w, device=p0.device).index_add(0, idx, dqw.sum(0)[:idx.shape[0]]),
@@ -447,8 +453,8 @@ def _unpack_fwd_op(o: torch.Tensor, gates: torch.Tensor, pos: torch.Tensor, N: i
     M = o.shape[0] * N
     ys = [torch.empty(M, *((3,) if i >= 2 else ()), H * d, device=o.device, dtype=o.dtype) for i, d in enumerate(dims)]
     grid, bl = _launch_kinds(M, H, dims)
-    _unpack_fwd[grid](o.contiguous(), gates.contiguous(), pos, *ys, M, N, length, H=H, D0=dims[0], D1=dims[1], D2=dims[2], D3=dims[3], **_padded_kinds(dims),
-                      VPOS=vpos, BLOCK=bl, num_warps=UNPACK_WARPS)
+    _unpack_fwd[grid](o.contiguous(), gates, pos, *ys, M, N, length, H=H, D0=dims[0], D1=dims[1], D2=dims[2], D3=dims[3], **_padded_kinds(dims),
+                      VPOS=vpos, BLOCK=bl, GR=gates.stride(0), num_warps=UNPACK_WARPS)
     return ys
 
 
@@ -463,21 +469,21 @@ def _unpack_bwd_op(dy0: torch.Tensor, dy1: torch.Tensor, dy2: torch.Tensor, dy3:
                    N: int, H: int, dims: List[int], length: float, vpos: bool) -> List[torch.Tensor]:
     M = o.shape[0] * N
     do = torch.empty_like(o)
-    dg = torch.empty_like(gates)
+    dg = torch.empty(gates.shape, device=gates.device, dtype=gates.dtype)              # contiguous (the gates may be a view of a wider projection)
     grid, bl = _launch_kinds(M, H, dims)
     _unpack_bwd[grid](o, gates, pos, dy0.contiguous(), dy1.contiguous(), dy2.contiguous(), dy3.contiguous(), do, dg, M, N, length,
-                      H=H, D0=dims[0], D1=dims[1], D2=dims[2], D3=dims[3], **_padded_kinds(dims), VPOS=vpos, BLOCK=bl, num_warps=UNPACK_WARPS)
+                      H=H, D0=dims[0], D1=dims[1], D2=dims[2], D3=dims[3], **_padded_kinds(dims), VPOS=vpos, BLOCK=bl, GR=gates.stride(0), num_warps=UNPACK_WARPS)
     return [do, dg]
 
 
 @_unpack_bwd_op.register_fake
 def _(dy0, dy1, dy2, dy3, o, gates, pos, N, H, dims, length, vpos):
-    return [torch.empty_like(o), torch.empty_like(gates)]
+    return [torch.empty_like(o), gates.new_empty(gates.shape)]
 
 
 def _unpack_setup(ctx, inputs, output):
     o, gates, pos, N, H, dims, length, vpos = inputs
-    ctx.save_for_backward(o.contiguous(), gates.contiguous(), pos)
+    ctx.save_for_backward(o.contiguous(), gates, pos)
     ctx.conf = (N, H, dims, length, vpos)
 
 
@@ -494,7 +500,8 @@ _unpack_fwd_op.register_autograd(_unpack_backward, setup_context=_unpack_setup)
 
 
 def qkv_pack(qkv: dict, pos: torch.Tensor, angles: torch.Tensor, q_norm, k_norm, heads: int, hmult: dict, eps: float = 1e-5, value_position: bool = True):
-    """qkv {kind: [B, N, (3,) W]} (TypedLinear outputs), pos [B, N, 3], angles [N, F] -> q, k, v [B, H, N, D] (the matmul dtype)"""
+    """qkv {kind: [B, N, (3,) W]} (TypedLinear outputs; the 0e may be wider: q | k | v first, then the gates of the attention, one projection), pos [B, N, 3],
+    angles [G, N, F] (G = 1: the structure of every sample, or B: one per sample) or [N, F] -> q, k, v [B, H, N, D] (the matmul dtype)"""
     B, N = pos.shape[:2]
     dims = [hmult[k] for k in KINDS]
     if dims[0] % 2:
@@ -507,13 +514,20 @@ def qkv_pack(qkv: dict, pos: torch.Tensor, angles: torch.Tensor, q_norm, k_norm,
     ps = [p.to(dt).contiguous() if i or not p.is_contiguous() or p.dtype not in (dt, torch.float32) else p for i, p in enumerate(ps)]   # the 0e read as it is
     qw = torch.cat([q_norm[k].float() for k in KINDS])
     kw = torch.cat([k_norm[k].float() for k in KINDS])
+    angles = angles.reshape(-1, N, angles.shape[-1])
+    if angles.shape[0] not in (1, B):
+        raise ValueError(f"angles of {angles.shape[0]} structures for {B} samples")
     q, k, v = _pack_fwd_op(*ps, pos.detach().float().contiguous(), angles.detach().float().contiguous(), qw, kw, B, N, heads, dims, eps, value_position)
     return q, k, v
 
 
 def out_unpack(o: torch.Tensor, gates: torch.Tensor, pos: torch.Tensor, heads: int, hmult: dict, length: float, value_position: bool = True) -> dict:
-    """o [B, H, N, D], gate logits [B, N, G] (before the sigmoid, the kinds in order), pos [B, N, 3] -> {kind: [B, N, (3,) H d_k]}"""
+    """o [B, H, N, D], gate logits [B, N, G] (before the sigmoid, the kinds in order; may be a column range of a wider projection), pos [B, N, 3] ->
+    {kind: [B, N, (3,) H d_k]}"""
     B, N = pos.shape[:2]
     dims = [hmult[k] for k in KINDS]
-    ys = _unpack_fwd_op(o, gates.reshape(B * N, -1), pos.detach().float().contiguous(), N, heads, dims, float(length), value_position)
+    g = gates.reshape(B * N, gates.shape[-1])
+    if g.stride(-1) != 1:
+        g = g.contiguous()
+    ys = _unpack_fwd_op(o, g, pos.detach().float().contiguous(), N, heads, dims, float(length), value_position)
     return {k: y.reshape(B, N, *y.shape[1:]) for k, y in zip(KINDS, ys)}

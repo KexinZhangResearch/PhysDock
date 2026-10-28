@@ -10,7 +10,12 @@ from PhysDock.data import CCDLibrary, FeatureConfig, PhysDockDataloader, PhysDoc
 
 
 def _features_only(samples):
-    return samples[0].features      # batch size 1, training needs no metadata
+    """the training batch without metadata: one structure as it is (no batch dimension), several stacked [B, ...] (the training features are padded to the same
+    sizes)"""
+    if len(samples) == 1:
+        return samples[0].features
+    keys = samples[0].features.keys()
+    return {k: torch.stack([s.features[k] for s in samples]) for k in keys}
 
 
 class PhysDockDataModule(L.LightningDataModule):
@@ -26,15 +31,16 @@ class PhysDockDataModule(L.LightningDataModule):
         seed: seed of the validation subset and the training sampler
         systems: text file with system names (one per line, in root/train_val): train on these systems only, drawn uniformly, and validate on the first
             num_val_systems of them (overfitting tests); null = all systems, weighted
+        batch_size: structures per training step (stacked [B, ...]; 1: no batch dimension)
     """
 
     def __init__(self, features: dict, val_features: dict, root: str, samples_per_epoch: int, num_workers: int,
-                 num_val_systems: int = 32, val_num_workers: int = 2, ccd: str = None, seed: int = 0, systems: str = None) -> None:
+                 num_val_systems: int = 32, val_num_workers: int = 2, ccd: str = None, seed: int = 0, systems: str = None, batch_size: int = 1) -> None:
         super().__init__()
         self.features, self.val_features = FeatureConfig(**features), FeatureConfig(**val_features)
         self.root, self.samples_per_epoch, self.num_workers = Path(root), samples_per_epoch, num_workers
         self.num_val_systems, self.val_num_workers = num_val_systems, val_num_workers
-        self.ccd_path, self.seed, self.systems = ccd, seed, systems
+        self.ccd_path, self.seed, self.systems, self.batch_size = ccd, seed, systems, batch_size
         self.train_set = self.val_set = None
 
     def setup(self, stage: str = None) -> None:
@@ -60,7 +66,7 @@ class PhysDockDataModule(L.LightningDataModule):
         # from the step of its checkpoint: its draws are seeded with that step too, so it does not repeat the systems the epoch began with.
         start = self.trainer.global_step if self.trainer is not None else 0
         print(f"[data] training sampler seeded from step {start}", flush=True)
-        return PhysDockDataloader(self.train_set, weighted_sampling=True, num_samples=self.samples_per_epoch,
+        return PhysDockDataloader(self.train_set, batch_size=self.batch_size, weighted_sampling=True, num_samples=self.samples_per_epoch,
                                   num_workers=self.num_workers, collate_fn=_features_only, distributed=True,
                                   seed=self.seed + 7919 * start, pin_memory=torch.cuda.is_available())
 

@@ -1,11 +1,11 @@
-"""The attention of Pomelo's DiT blocks as Triton kernels (forward and backward), for a batch of noisy samples of one structure:
+"""The attention of Pomelo's DiT blocks as Triton kernels (forward and backward), for a batch of noisy samples of one structure each, or of one structure:
 
     s[b, h, i, j] = scale * q_i . k_j  -  w[b, h] |p_i - p_j|^2  +  wc[h] [chain_i == chain_j]  +  we[h] [entity_i == entity_j]      (keys j < n_valid)
     o[b, h, i]    = sum_j softmax_j(s) v_j
 
     q, k: [B, H, N, Dqk], v: [B, H, N, Dv] (any widths up to 256; Pomelo: the typed channels of a head flattened, v with the positions appended: the direction
-    messages come out of the same sum), p: [B, N, 3] (the positions of the attention: noisy atoms / token centres), w: [B, H] >= 0, ids: [N, 2] (chain, entity),
-    wc / we: [H, 2] (code_weight)
+    messages come out of the same sum), p: [B, N, 3] (the positions of the attention: noisy atoms / token centres), w: [B, H] >= 0, ids: [G, N, 2] (chain, entity),
+    wc / we: [H, 2] (code_weight); the structures: G = 1 (every sample of one structure) or G = B (every sample of its own structure: its n_valid, ids)
 
 What the torch path (PhysDock.pomelo.primitives.attentions) builds as extra columns of q and k (4 for the distance, 2 x code_dim for the chain / entity codes) is
 computed here from the positions and the ids, in float32: the softmax sees -w |p_i - p_j|^2 where the torch path has 2 w p_i . p_j - w |p_j|^2 (the term of the
@@ -174,7 +174,7 @@ def _fwd_step(start_n, q_a, q_b, kb, vb, skn, svn, nv, m_i, l_i, acc_a, acc_b, q
 
 
 @triton.jit
-def _fwd(Q, K, V, POS, W, IDS, CW, NV, TILES, O, LSE, qk_scale, H, N, spb,
+def _fwd(Q, K, V, POS, W, IDS, CW, NV, TILES, O, LSE, qk_scale, H, N, spb, GS,
          sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sob, soh, son,
          DQK: tl.constexpr, QA: tl.constexpr, QB: tl.constexpr, DV: tl.constexpr, VA: tl.constexpr, VB: tl.constexpr,
          DIST: tl.constexpr, CODES: tl.constexpr, MODE: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, ORDERED: tl.constexpr):
@@ -184,6 +184,8 @@ def _fwd(Q, K, V, POS, W, IDS, CW, NV, TILES, O, LSE, qk_scale, H, N, spb,
     pid_m, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // H, bh % H
     b64, h64 = b.to(tl.int64), h.to(tl.int64)
+    g64 = b64 * GS                                                                  # the structure of the sample (GS 0: one structure for every sample)
+    NV, IDS, TILES = NV + g64, IDS + g64 * 2 * N, TILES + g64 * (2 + 3 * N)
     nv = tl.load(NV)
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     m_in = offs_m < nv
@@ -326,7 +328,7 @@ def _bwd_step(start_m, k_a, k_b, v_a, v_b, dk_a, dk_b, dv_a, dv_b, gw, ga, ge, q
 
 
 @triton.jit
-def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, TILES, DO, LSE, DELTA, DK, DV_, DW, DCW, DQ32, qk_scale, scale, H, N, spb,
+def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, TILES, DO, LSE, DELTA, DK, DV_, DW, DCW, DQ32, qk_scale, scale, H, N, spb, GS,
               sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdob, sdoh, sdon, sdkb, sdkh, sdkn, sdvb, sdvh, sdvn,
               DQK: tl.constexpr, QA: tl.constexpr, QB: tl.constexpr, DV: tl.constexpr, VA: tl.constexpr, VB: tl.constexpr,
               DIST: tl.constexpr, CODES: tl.constexpr, GRAD_W: tl.constexpr, GRAD_CW: tl.constexpr, MODE: tl.constexpr,
@@ -338,6 +340,8 @@ def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, TILES, DO, LSE, DELTA, DK, DV_, DW, 
     b, h = bh // H, bh % H
     b64, h64 = b.to(tl.int64), h.to(tl.int64)
     bh64 = b64 * H + h64
+    g64 = b64 * GS
+    NV, IDS, TILES = NV + g64, IDS + g64 * 2 * N, TILES + g64 * (2 + 3 * N)
     nv = tl.load(NV)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     n_in = offs_n < nv
@@ -413,7 +417,7 @@ def _bwd_dkdv(Q, K, V, POS, W, IDS, CW, NV, TILES, DO, LSE, DELTA, DK, DV_, DW, 
 
 
 @triton.jit
-def _bwd_dq(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DQ, qk_scale, scale, H, N, spb,
+def _bwd_dq(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DQ, qk_scale, scale, H, N, spb, GS,
             sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdob, sdoh, sdon, sdqb, sdqh, sdqn,
             DQK: tl.constexpr, QA: tl.constexpr, QB: tl.constexpr, DV: tl.constexpr, VA: tl.constexpr, VB: tl.constexpr,
             DIST: tl.constexpr, CODES: tl.constexpr, MODE: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
@@ -421,6 +425,8 @@ def _bwd_dq(Q, K, V, POS, W, IDS, CW, NV, DO, LSE, DELTA, DQ, qk_scale, scale, H
     pid_m, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // H, bh % H
     b64, h64 = b.to(tl.int64), h.to(tl.int64)
+    g64 = b64 * GS
+    NV, IDS = NV + g64, IDS + g64 * 2 * N
     nv = tl.load(NV)
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     m_in = offs_m < nv
@@ -514,25 +520,25 @@ def _mode(dtype: torch.dtype) -> int:
 
 
 def _tile_order(ids: torch.Tensor, n_valid: torch.Tensor, tile: int) -> torch.Tensor:
-    """ids [2, N] (chain, entity; int32) -> int32 [2 + 3 N]: the number of uniform key tiles of `tile` rows (one chain and one entity over their real rows), the
-    number of tiles with real rows, the tiles in the order uniform, the others, the empty ones (padded to N entries), the chain and the entity of every tile
-    (its first real row). Torch ops on the device (no synchronisation)"""
-    n = ids.shape[1]
+    """ids [G, 2, N] (chain, entity of every structure; int32), n_valid [G] -> int32 [G, 2 + 3 N]: per structure the number of uniform key tiles of `tile`
+    rows (one chain and one entity over their real rows), the number of tiles with real rows, the tiles in the order uniform, the others, the empty ones
+    (padded to N entries), the chain and the entity of every tile (its first real row). Torch ops on the device (no synchronisation)"""
+    g, _, n = ids.shape
     nt = -(-n // tile)
     big = 2 ** 30
-    real = (torch.arange(nt * tile, device=ids.device) < n_valid).view(nt, tile)
-    x = F.pad(ids, (0, nt * tile - n)).view(2, nt, tile)
-    lo = torch.where(real, x, big).amin(-1)
-    hi = torch.where(real, x, -big).amax(-1)
+    real = (torch.arange(nt * tile, device=ids.device)[None] < n_valid[:, None]).view(g, nt, tile)
+    x = F.pad(ids, (0, nt * tile - n)).view(g, 2, nt, tile)
+    lo = torch.where(real[:, None], x, big).amin(-1)                                 # [G, 2, nt]
+    hi = torch.where(real[:, None], x, -big).amax(-1)
     has = real.any(-1)
-    uni = (lo == hi).all(0) & has
+    uni = (lo == hi).all(1) & has
     key = torch.where(uni, 0, torch.where(has, 1, 2))
-    order = torch.sort(key, stable=True).indices.to(torch.int32)
-    out = torch.zeros(2 + 3 * n, device=ids.device, dtype=torch.int32)
-    out[0], out[1] = uni.sum(), has.sum()
-    out[2:2 + nt] = order
-    out[2 + n:2 + n + nt] = lo[0]
-    out[2 + 2 * n:2 + 2 * n + nt] = lo[1]
+    order = torch.sort(key, dim=-1, stable=True).indices.to(torch.int32)
+    out = torch.zeros(g, 2 + 3 * n, device=ids.device, dtype=torch.int32)
+    out[:, 0], out[:, 1] = uni.sum(-1), has.sum(-1)
+    out[:, 2:2 + nt] = order
+    out[:, 2 + n:2 + n + nt] = lo[:, 0]
+    out[:, 2 + 2 * n:2 + 2 * n + nt] = lo[:, 1]
     return out
 
 
@@ -560,7 +566,7 @@ def _attention_fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, n_valid: t
     extra = {"maxnreg": cap} if cap else {}
     _fwd[(triton.cdiv(N, bm), B * H)](
         q, k, v, pos if pos is not None else z, w if w is not None else z, ids if ids is not None else z, code_weight if code_weight is not None else z,
-        n_valid, tiles, o, lse, scale * LOG2E, H, N, pos.stride(0) if pos is not None else 0,
+        n_valid, tiles, o, lse, scale * LOG2E, H, N, pos.stride(0) if pos is not None else 0, int(n_valid.shape[0] > 1),
         *q.stride()[:3], *k.stride()[:3], *v.stride()[:3], *o.stride()[:3],
         DQK=dqk, QA=qa, QB=qb, DV=dv, VA=va, VB=vb, DIST=pos is not None, CODES=ids is not None, MODE=mode,
         BLOCK_M=bm, BLOCK_N=bn, ORDERED=ordered, num_warps=warps, num_stages=stages, **extra)
@@ -600,7 +606,8 @@ def _attention_bwd(do: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.
     flags.update(BLOCK_M=bm, BLOCK_N=bn)
     ordered = ids is not None and N > ORDERED_ROWS
     tiles = _tile_order(ids, n_valid, bm) if ordered else z                          # the query tiles
-    args = (q, k, v, *common, tiles, do, lse, delta, dk, dvv, gw, gcw, dq32, scale * LOG2E, scale, H, N, sp,
+    gs = int(n_valid.shape[0] > 1)
+    args = (q, k, v, *common, tiles, do, lse, delta, dk, dvv, gw, gcw, dq32, scale * LOG2E, scale, H, N, sp, gs,
             *q.stride()[:3], *k.stride()[:3], *v.stride()[:3], *do.stride()[:3], *dk.stride()[:3], *dvv.stride()[:3])
     grads = dict(GRAD_W=grad_w and pos is not None, GRAD_CW=grad_cw and ids is not None, FUSED_DQ=fused, ORDERED=ordered)
     extra = {"maxnreg": MAXNREG["bwd"]} if MAXNREG.get("bwd") else {}
@@ -610,7 +617,7 @@ def _attention_bwd(do: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.
     bm, bn, warps, stages = _config(half, N, qa + qb, "dq")
     flags.update(BLOCK_M=bm, BLOCK_N=bn)
     _bwd_dq[(triton.cdiv(N, bm), B * H)](
-        q, k, v, *common, do, lse, delta, dq, scale * LOG2E, scale, H, N, sp,
+        q, k, v, *common, do, lse, delta, dq, scale * LOG2E, scale, H, N, sp, gs,
         *q.stride()[:3], *k.stride()[:3], *v.stride()[:3], *do.stride()[:3], *dq.stride()[:3],
         num_warps=warps, num_stages=stages, **flags)
     return dq, dk, dvv, gw, gcw
@@ -661,10 +668,11 @@ def pomelo_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, n_valid:
 
     Args:
         q, k: [B, H, N, Dqk], v: [B, H, N, Dv]: float32, bfloat16 or float16 of one dtype (the last dimension contiguous)
-        n_valid: int32 tensor of one element: the real positions are 0 .. n_valid - 1
+        n_valid: int32 [G]: the real positions of every structure are 0 .. n_valid - 1; G = 1 (one structure for every sample) or B (one per sample)
         scale: the factor of q . k
         pos: [B, N, 3] positions of the distance term (no gradient) and w [B, H] its weight (>= 0); None: no distance term
-        ids: [N, 2] integer chain and entity ids and code_weight [H, 2] the weights of [same chain], [same entity]; None: no such terms
+        ids: [G, N, 2] (or [N, 2]) integer chain and entity ids of every structure and code_weight [H, 2] the weights of [same chain], [same entity]; None: no
+            such terms
 
     Returns:
         [B, H, N, Dv] (0 at the rows from n_valid on)
@@ -682,10 +690,14 @@ def pomelo_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, n_valid:
             raise ValueError(f"the distance term needs pos [B, N, 3] = {(B, N, 3)} (got {tuple(pos.shape)}) and w [B, H]")
         pos = pos.detach().float().permute(0, 2, 1).contiguous()                        # [B, 3, N]: one coalesced load per axis
         w = w.float().contiguous()
+    n_valid = n_valid.to(device=q.device, dtype=torch.int32).reshape(-1)
+    G = n_valid.shape[0]
+    if G not in (1, B):
+        raise ValueError(f"n_valid of {G} structures for {B} samples (one structure for all samples, or one per sample)")
     if ids is not None:
-        if ids.shape != (N, 2) or code_weight is None or code_weight.shape != (H, 2):
-            raise ValueError(f"the chain / entity terms need ids [N, 2] (got {tuple(ids.shape)}) and code_weight [H, 2]")
-        ids = ids.detach().to(torch.int32).T.contiguous()                               # [2, N]
+        ids = ids.reshape(-1, N, 2) if ids.dim() == 2 else ids
+        if ids.shape != (G, N, 2) or code_weight is None or code_weight.shape != (H, 2):
+            raise ValueError(f"the chain / entity terms need ids [G, N, 2] = {(G, N, 2)} (got {tuple(ids.shape)}) and code_weight [H, 2]")
+        ids = ids.detach().to(torch.int32).transpose(1, 2).contiguous()                 # [G, 2, N]
         code_weight = code_weight.float().contiguous()
-    n_valid = n_valid.to(device=q.device, dtype=torch.int32).reshape(1)
     return _attention_fwd(q, k, v, n_valid, pos, w, ids, code_weight, float(scale), _mode(q.dtype))[0]

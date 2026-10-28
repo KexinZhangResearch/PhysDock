@@ -2,9 +2,10 @@
 # python scripts/train/train.py --config-name train_pomelo [overrides], e.g.
 #   python scripts/train/train.py --config-name train_pomelo model.backend=triton compile=true
 #   python scripts/train/train.py --config-name train_pomelo model=tiny trainer.max_steps=200 data.samples_per_epoch=100     (quick test)
+#   python scripts/train/train.py --config-name train_pomelo data.batch_size=48                                               (48 structures, one noisy sample each)
 #   python scripts/train/train.py --config-name train_pomelo trainer=ddp hydra.run.dir=logs/train/<run>
 defaults:
-  - model: r6121_plain            # pomelo/model/{r6121_plain (default: no AdaLN, no t), r6121 (AdaLN + t), tiny}.yaml
+  - model: base                   # pomelo/model/{base, tiny}.yaml
   - features@features             # pomelo/features.yaml: training featurisation
   - features@val_features         # validation featurisation (inference settings)
   - loss@loss                     # pomelo/loss.yaml
@@ -24,7 +25,7 @@ ckpt_path: auto                   # resume this Lightning checkpoint (weights, o
 compile: false                    # torch.compile every DiT block, the condition encoder and the parts of the decoder between the blocks (Pomelo.prepare_training)
 checkpoint_blocks: false          # activation checkpointing of every DiT block (less memory, one more forward)
 keep_checkpoint_every: 5000       # also a checkpoint every this many steps, all kept (checkpoints/kept/; null: none)
-cuda_graphs: true                 # with compile, 16-mixed / bf16-mixed only: the compiled regions as CUDA graphs (r6121 208 -> 188 ms; off at precision 32, where the capture hung)
+cuda_graphs: true                 # with compile, 16-mixed / bf16-mixed only: the compiled regions as CUDA graphs (off at precision 32, where the capture hung)
 matmul_precision: auto          # float32 matmuls: auto = TF32 if the GPU supports it; highest = full float32
 progress_refresh: 20            # steps between updates of the progress bar (in a log file: one line per update)
 text_log_every: 100             # steps between the text lines of the losses (means of x_mse, smooth lDDT, gradient norm, s / step); 0: none

@@ -17,7 +17,11 @@ Every feature at the finest scale it is defined at, and of the kind it is (0e sc
                1o  templ_pos: the template (the pseudo-beta atom, every chain in a frame of its own), templ_next / templ_prev: the chain neighbours of the template
   ids          residue_index, asym_id, entity_id, sym_id of the conformers (the RoPE and the chain / entity codes of every scale)
   topology     bond_index [Nb, 2] / bond_feat (type, ring, conjugated, rotatable, between conformers): the bonds inside the components and the peptide bonds (C(i) -
-               N(i + 1) of consecutive standard residues of a chain); the fragment edges are the bonds between fragments, the conformer edges those between conformers
+               N(i + 1) of consecutive standard residues of a chain); edge_src / edge_dst [2 Nb]: every bond in both directions (the message passing) with
+               edge_cross_frag / edge_cross_conf: the edges between two fragments / two conformers (the edges of the coarser scales)
+  flags        the per-structure parts of the model's inputs computed here: the atom flags (protein, ligand, pocket of its conformer, a single-atom fragment,
+               three bonded neighbours, bonded neighbours in its conformer) at the end of atom_feat, the fragment flags (protein, ligand, pocket) at the end of
+               frag_feat; chains and entities of the crop numbered 0 ..
   maps         atom_to_fragment, atom_to_conformer, fragment_to_conformer; rs_fragment / rs_atom (the rigid sets), atom_rs (the entry of every atom in its own set)
 
 The crop takes whole conformers, closest to the crop centre first, until one of the budgets would overflow: atoms <= atom_crop_size, fragments <= fragment_crop_size
@@ -46,9 +50,11 @@ ATOM_COLUMNS = [i for i in range(167) if not (i < 3 or 158 <= i < 161)]      # r
 RWSE_STEPS = 16
 BOND_TYPES = (Chem.BondType.SINGLE, Chem.BondType.DOUBLE, Chem.BondType.TRIPLE, Chem.BondType.AROMATIC)
 N_BOND_FEAT = len(BOND_TYPES) + 1 + 4                 # type one-hot (+ other), in ring, conjugated, rotatable, between conformers
-N_ATOM_FEAT = len(ATOM_COLUMNS) + RWSE_STEPS + 2      # + n_cut, has_ref
+ATOM_FLAGS = ("protein", "ligand", "pocket", "single-atom fragment", "three bonded neighbours", "bonded neighbours in its conformer")
+FRAG_FLAGS = ("protein", "ligand", "pocket")
+N_ATOM_FEAT = len(ATOM_COLUMNS) + RWSE_STEPS + 2 + len(ATOM_FLAGS)      # + n_cut, has_ref, the flags
 FRAG_SLOTS = 8
-N_FRAG_FEAT = 6 + FRAG_SLOTS
+N_FRAG_FEAT = 6 + FRAG_SLOTS + len(FRAG_FLAGS)
 N_CONF_FEAT = 32 + 3 + 1 + 7 + 3 + 3 + 3             # restype, kinds, pocket, key residues, template flags, used flags, size
 REF_TRANS = 1.0                                       # Angstrom: the random shift of every augmented reference frame
 REF_SWAPS = {"ARG": (("NH1", "NH2"),)}                # the CCD reference of ARG has NH1 trans to CD (PDB: cis; aligned 0.66 A as named, 0.12 A swapped)
@@ -258,6 +264,9 @@ class MultiscaleFeaturizer:
         for x in comps:
             x["asym"] = remap[x["asym"]]
         asym_to_chain = {remap[a]: c for a, c in asym_to_chain.items() if a in remap}
+        ents = {}                                             # the entities of the crop numbered 0 .. too (the codes of the attention)
+        for x in comps:
+            x["entity"] = ents.setdefault(x["entity"], len(ents))
         return self._features(comps, asym_to_chain, entry, use_pocket, use_key_res)
 
     def _assembly(self, chains, data) -> dict:
@@ -348,7 +357,7 @@ class MultiscaleFeaturizer:
         rs_frag, rs_atom, rs_ref, atom_rs = [], [], [], np.zeros(na, dtype=np.int64)
         ref_f_nbr, ref_conf = np.zeros((na, 3), np.float32), np.zeros((na, 3), np.float32)
         frag_offset = np.zeros((nf, 3), np.float32)
-        frag_feat = np.zeros((nf, N_FRAG_FEAT), np.float32)
+        frag_feat = np.zeros((nf, N_FRAG_FEAT - len(FRAG_FLAGS)), np.float32)   # (the flags appended below)
         bond_ref = np.zeros((len(bond_index), 2, 3), np.float32)
         frame_of = np.zeros((nf, 3), np.float64)                # the centre of every rigid set in the reference (for bond_ref)
         e = 0
@@ -428,14 +437,22 @@ class MultiscaleFeaturizer:
         conf_feat = np.concatenate([np.eye(32)[restype], np.stack([is_protein, is_ligand, short_poly], -1), is_pocket[:, None], key_res,
                                     np.stack([templ_on, nxt >= 0, prv >= 0], -1).astype(np.float32), np.repeat(used[None], nc, 0),
                                     np.stack([np.diff(a_off) / 16, np.diff(f_off) / 8, [float(x["graph"].has_ref) for x in comps]], -1)], -1)
+        # the per-structure parts of the model's inputs: the flags of the atoms and fragments, the edges (every bond both ways) and their kinds
+        e_src, e_dst = np.concatenate([bond_index[:, 0], bond_index[:, 1]]), np.concatenate([bond_index[:, 1], bond_index[:, 0]])
+        cross_conf = (a2c[e_src] != a2c[e_dst]).astype(np.float32)
+        intra_deg = np.bincount(e_dst, weights=1 - cross_conf, minlength=na)
+        atom_feat = np.concatenate([atom_feat, np.stack([is_protein[a2c], is_ligand[a2c], is_pocket[a2c], frag_feat[a2f, 3], has3, intra_deg > 0], -1)], -1)
+        frag_feat = np.concatenate([frag_feat, np.stack([is_protein[f2c], is_ligand[f2c], is_pocket[f2c]], -1)], -1)
         t = {
-            "x_gt": x_gt, "atom_mask": np.ones(na, np.float32), "atom_to_fragment": a2f, "atom_to_conformer": a2c, "atom_feat": atom_feat,
+            "x_gt": x_gt, "atom_mask": np.ones(na, np.float32), "atom_to_fragment": a2f, "atom_to_conformer": a2c, "atom_feat": atom_feat.astype(np.float32),
             "v_ref": v_ref, "nbr3": nbr3, "has3": has3.astype(np.float32), "ref_f_nbr": ref_f_nbr, "ref_conf": ref_conf, "atom_rs": atom_rs,
             "ref_feat": np.concatenate([x["graph"].ref_feat for x in comps]),
-            "fragment_mask": np.ones(nf, np.float32), "fragment_to_conformer": f2c, "frag_feat": frag_feat, "frag_ref_offset": frag_offset,
+            "fragment_mask": np.ones(nf, np.float32), "fragment_to_conformer": f2c, "frag_feat": frag_feat.astype(np.float32), "frag_ref_offset": frag_offset,
             "rs_fragment": np.array(rs_frag, np.int64), "rs_atom": np.array(rs_atom, np.int64), "rs_ref": np.array(rs_ref, np.float32).reshape(-1, 3),
             "rs_mask": np.ones(len(rs_frag), np.float32), "conf_has_ref": np.array([float(x["graph"].has_ref) for x in comps], np.float32),
             "bond_index": bond_index, "bond_feat": bond_feat, "bond_ref": bond_ref, "bond_mask": np.ones(len(bond_index), np.float32),
+            "edge_src": e_src, "edge_dst": e_dst, "edge_feat": np.concatenate([bond_feat, bond_feat]), "edge_mask": np.ones(len(e_src), np.float32),
+            "edge_cross_frag": (a2f[e_src] != a2f[e_dst]).astype(np.float32), "edge_cross_conf": cross_conf,
             "token_mask": np.ones(nc, np.float32), "conf_feat": conf_feat.astype(np.float32), "restype": restype, "is_protein": is_protein,
             "is_ligand": is_ligand, "is_pocket": is_pocket, "key_res_feat": key_res, "residue_index": res_idx, "asym_id": asym, "entity_id": entity,
             "sym_id": sym, "token_to_centre_atom": centre_atom, "token_to_pseudo_beta_atom": beta_atom,
@@ -455,12 +472,14 @@ class MultiscaleFeaturizer:
     def _pad(self, t) -> None:
         """every scale padded to its budget (the padding at the end; index 0 and mask 0)"""
         b = self.budgets()
-        sizes = {"atoms": b["atoms"], "fragments": b["fragments"], "conformers": b["conformers"], "entries": b["entries"], "bonds": b["bonds"]}
+        sizes = {"atoms": b["atoms"], "fragments": b["fragments"], "conformers": b["conformers"], "entries": b["entries"], "bonds": b["bonds"],
+                 "edges": 2 * b["bonds"]}
         keys = {"atoms": ("x_gt", "atom_mask", "atom_to_fragment", "atom_to_conformer", "atom_feat", "v_ref", "nbr3", "has3", "ref_f_nbr", "ref_conf",
                           "atom_rs", "ref_feat", "atom_to_token"),
                 "fragments": ("fragment_mask", "fragment_to_conformer", "frag_feat", "frag_ref_offset"),
                 "entries": ("rs_fragment", "rs_atom", "rs_ref", "rs_mask"),
                 "bonds": ("bond_index", "bond_feat", "bond_ref", "bond_mask"),
+                "edges": ("edge_src", "edge_dst", "edge_feat", "edge_mask", "edge_cross_frag", "edge_cross_conf"),
                 "conformers": ("token_mask", "conf_has_ref", "conf_feat", "restype", "is_protein", "is_ligand", "is_pocket", "key_res_feat", "residue_index", "asym_id",
                                "entity_id", "sym_id", "token_to_centre_atom", "token_to_pseudo_beta_atom", "templ_pos", "templ_on", "templ_next", "templ_prev")}
         for scale, names in keys.items():
