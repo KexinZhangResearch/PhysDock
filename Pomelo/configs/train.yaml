@@ -1,0 +1,108 @@
+# Pomelo training: python Pomelo/scripts/train.py [overrides], e.g.
+#   python Pomelo/scripts/train.py model.backend=triton compile=true
+#   python Pomelo/scripts/train.py model=tiny trainer.max_steps=200                 (quick test)
+#   python Pomelo/scripts/train.py data.batch_size=48 data.num_workers=32           (48 structures, one noisy sample each)
+#   python Pomelo/scripts/train.py trainer.devices=-1 trainer.strategy=ddp          (all GPUs of the node)
+defaults:
+  - model: base                   # model/{base, tiny}.yaml
+  - features@features             # training featurisation
+  - features@val_features         # validation featurisation (inference settings)
+  - _self_
+
+task_name: train
+root_dir: ${oc.env:POMELO_ROOT}
+output_dir: ${hydra:runtime.output_dir}   # logs/train/<time>: checkpoints, wandb, .hydra
+ccd: ${root_dir}/data/ccd_id_meta_data.pkl.gz
+sigma_data: 16.0                  # data scale (Angstrom): the model diffuses x_gt / sigma_data
+seed: 42
+init_from: null                   # start from the weights of this checkpoint
+ckpt_path: auto                   # resume this checkpoint (weights, optimiser, EMA, step); auto: the newest complete one of ${output_dir}/checkpoints; null: never
+compile: false                    # torch.compile every block, the encoder and the parts of the decoder between the transformers (Pomelo.prepare_training)
+checkpoint_blocks: false          # activation checkpointing of every block
+cuda_graphs: true                 # with compile, 16-mixed / bf16-mixed only: the compiled regions as CUDA graphs (off at precision 32, where the capture hung)
+keep_checkpoint_every: 5000       # also a checkpoint every this many steps, all kept (checkpoints/kept/; null: none)
+matmul_precision: auto            # float32 matmuls: auto = TF32 if the GPU supports it; highest = full float32
+progress_refresh: 20              # steps between updates of the progress bar
+text_log_every: 100               # steps between the text lines of the losses; 0: none
+
+data:                             # Pomelo.training.PomeloDataModule
+  root: ${root_dir}/data/v1       # train_val/, train_val_samples_weights.json
+  samples_per_epoch: 10000        # weighted random systems per epoch
+  batch_size: 1                   # structures per step: 1 (model.num_augmentation_sample noisy samples of it) or model.num_augmentation_sample (one each)
+  num_workers: 8
+  num_val_systems: 32             # validation systems (a fixed subset of the training systems, seed ${seed})
+  val_num_workers: 4
+  ccd: ${ccd}
+  seed: ${seed}
+  systems: null                   # a text file with system names: train on these only (uniformly) and validate on the first num_val_systems
+
+loss:                             # Pomelo.models.loss.PomeloLoss
+  sigma_data: ${sigma_data}
+  weights:
+    x_mse: 4.0                    # aligned MSE of all atoms (EDM weighted)
+    ligand_mse: 0.0               # MSE of the ligand superposed on the ligand (EDM weighted)
+    smooth_lddt: 4.0              # smooth lDDT of all atom pairs closer than max_clamp_distance
+    within_smooth_lddt: 0.0       # smooth lDDT of the pairs inside each conformer
+  alpha_ligand: 10.0              # ligand weight in the x_mse superposition (1 + alpha_ligand)
+  ligand_align_weight: 1000.0     # ligand_mse superposition: ligand atoms x, other atoms 1 / x
+  max_clamp_distance: 15.0
+  align_grad: true                # the gradient through the superposition
+  lddt_backend: triton            # smooth lDDT by the Triton kernels (Pomelo.models.kernels.lddt)
+
+val:                              # validation: the diffusion loss, then sampling + structure metrics
+  num_samples: 5
+  steps: 20
+
+trainer:                          # lightning.pytorch.Trainer arguments
+  accelerator: gpu
+  devices: 1
+  strategy: auto
+  num_nodes: 1
+  precision: 16-mixed             # float16 (the encoder, the streams and the loss float32); 32: TF32 matmuls
+  max_steps: 1000000
+  gradient_clip_val: 10.0
+  accumulate_grad_batches: 1
+  log_every_n_steps: 10
+  val_check_interval: 2000
+  check_val_every_n_epoch: null
+  limit_val_batches: 1.0
+  num_sanity_val_steps: 0
+  use_distributed_sampler: false  # the data module shards training and validation over the ranks itself
+
+optim:                            # Muon for the weight matrices, AdamW for the rest (Pomelo.training.muon); or adamw; linear warmup, then a stepwise decay
+  optimizer: muon
+  muon:
+    momentum: 0.95
+    nesterov: true
+    ns_steps: 5
+    update_scale: 0.2             # RMS of a Muon update / lr (0.2 ~ AdamW: the same lr and weight decay serve both)
+  lr: 3.0e-4
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.0
+  scheduler:
+    warmup_steps: 100
+    start_decay_after: 5000
+    decay_every: 5000
+    decay_factor: 0.99
+
+ema:                              # moving average of the weights; validation and checkpoints use it
+  decay: 0.999
+  warm_start: false
+
+checkpoint:                       # only the newest checkpoint is kept (the new file written before the previous one is deleted)
+  every_n_train_steps: 1000
+  save_top_k: 1
+  save_last: false
+
+logger:                           # WandbLogger; logger=null disables logging
+  project: pomelo
+  name: ${task_name}
+  offline: auto
+  log_model: false
+
+hydra:
+  run:
+    dir: ${root_dir}/logs/${task_name}/${now:%Y-%m-%d_%H-%M-%S}
+  job:
+    chdir: false

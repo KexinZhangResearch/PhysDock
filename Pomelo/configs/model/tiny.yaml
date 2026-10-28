@@ -1,0 +1,23 @@
+# A small Pomelo for tests (the ratios of base; 2 heads per scale, one block per transformer).
+defaults:
+  - base
+  - _self_
+
+num_augmentation_sample: 4
+encoder:
+  c_atom: {even: 48, odd: 8, polar: 16, axial: 8}
+  c_frag: {even: 48, odd: 8, polar: 16, axial: 8}
+  c_conf: {even: 48, odd: 8, polar: 16, axial: 8}
+  rounds_atom: 1
+  rounds_frag: 1
+  rounds_conf: 1
+decoder:
+  heads_atom: 2
+  heads_frag: 2
+  heads_conf: 2
+  blocks_atom: 1
+  blocks_frag: 1
+  blocks_conf: 1
+  product_atom: 8
+  product_frag: 8
+  product_conf: 8
