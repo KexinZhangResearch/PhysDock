@@ -29,11 +29,11 @@ class Pomelo(nn.Module):
 
     def __init__(self, num_augmentation_sample: int, encoder, decoder, diffusion, sigma_data: float, backend: str = "torch") -> None:
         super().__init__()
-        self.num_augmentation_sample, self.sigma_data = num_augmentation_sample, sigma_data
+        self.num_augmentation_sample = num_augmentation_sample
+        self.sigma_data = sigma_data
         self.diffuser = FlowMatching(**diffusion)
         self.encoder = Encoder(**encoder)
         self.decoder = Decoder(**decoder)
-        self.cuda_graphs = False
         self.set_attention_backend(backend if backend == "triton" else "math")
 
     @classmethod
@@ -91,23 +91,36 @@ class Pomelo(nn.Module):
 
     REGIONS = ("embed", "down_to_frag", "down_to_conf", "up_to_frag", "up_to_atom", "velocity")
 
-    def prepare_training(self, compile: bool = True, checkpoint: bool = False, cuda_graphs: bool = False) -> None:
-        """every block torch.compile'd (static shapes: the crops are padded) and optionally activation-checkpointed while gradients are on; the encoder and
-        the parts of the decoder between the transformers compiled as regions of their own. cuda_graphs: as CUDA graphs (mode "reduce-overhead"; the step
-        then starts with torch.compiler.cudagraph_mark_step_begin, PomeloLitModule)"""
-        mode = "reduce-overhead" if cuda_graphs else None
-        self.cuda_graphs = compile and cuda_graphs
-        if compile:
-            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
-        for t in self.decoder.transformers():
-            t.prepare(compile, checkpoint, mode)
+    def prepare_training(self, compile: bool = True, checkpoint: bool = False) -> None:
+        """torch.compile of the training step region by region (as PhysDock.training.compile): one compiled call shared by all the blocks (their parameters
+        graph inputs: one graph per scale), the encoder and the parts of the decoder between the transformers as regions of their own; static shapes (the
+        crops are padded). checkpoint: the blocks activation-checkpointed. Only calls with gradients run compiled (validation and sampling stay eager)."""
+        from Pomelo.models.primitives import transformers
+        stacks = self.decoder.transformers()
+        for t in stacks:
+            t.checkpoint = checkpoint
         if not compile:
             return
+        torch._dynamo.config.inline_inbuilt_nn_modules = True                 # parameters as graph inputs: the blocks share graphs
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
+        call = torch.compile(transformers.call, dynamic=False)
+        checkpointed = torch.compile(transformers.checkpointed, dynamic=False)
+        for t in stacks:
+            t.call = call
+            t.checkpointed = checkpointed
 
-        def wrap(owner, name, mode_):
+        def wrap(owner, name):
+            # a float32 region: autocast is switched off outside the compiled function (torch 2.6: an autocast(enabled=False) inside a compiled function
+            # holds in its forward only, its backward runs the matrix products in the outer float16 and overflowed at the loss scale)
             eager = getattr(owner, name)
-            compiled = torch.compile(eager, dynamic=False, mode=mode_)
-            setattr(owner, name, lambda *args: compiled(*args) if torch.is_grad_enabled() else eager(*args))
-        wrap(self.encoder, "forward", None)
+            compiled = torch.compile(eager, dynamic=False)
+
+            def region(*args):
+                if not torch.is_grad_enabled():
+                    return eager(*args)
+                with torch.autocast(args[0].device.type if torch.is_tensor(args[0]) else "cuda", enabled=False):
+                    return compiled(*args)
+            setattr(owner, name, region)
+        wrap(self.encoder, "forward")
         for name in self.REGIONS:
-            wrap(self.decoder, name, mode)
+            wrap(self.decoder, name)

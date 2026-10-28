@@ -96,9 +96,13 @@ class PomeloLoss(nn.Module):
         super().__init__()
         if lddt_backend not in ("torch", "triton"):
             raise ValueError(f"lddt_backend must be torch or triton, got {lddt_backend!r}")
-        self.sigma_data, self.weights = sigma_data, dict(weights)
-        self.alpha_ligand, self.ligand_align_weight = alpha_ligand, ligand_align_weight
-        self.max_clamp_distance, self.align_grad, self.lddt_backend = max_clamp_distance, align_grad, lddt_backend
+        self.sigma_data = sigma_data
+        self.weights = dict(weights)
+        self.alpha_ligand = alpha_ligand
+        self.ligand_align_weight = ligand_align_weight
+        self.max_clamp_distance = max_clamp_distance
+        self.align_grad = align_grad
+        self.lddt_backend = lddt_backend
 
     def terms(self, outputs, batch) -> dict:
         """the unweighted terms {name: scalar} (the means over the samples), in float32"""

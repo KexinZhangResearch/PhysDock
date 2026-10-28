@@ -1,6 +1,0 @@
-# Global parameters of Pomelo, composed at the config root as `global` (by configs/train_pomelo.yaml) and referenced as ${global.<key>} by the model, diffusion and
-# loss configs. Override e.g. `global.sigma_data=8`.
-sigma_data: 16.0                # data scale (Angstrom): the model diffuses x_gt / sigma_data and returns x * sigma_data
-sigma_data_conformer: 4.0       # Angstrom: scale of the reference conformers (ligands: coordinate std ~3 A, radius of gyration ~4 A; residues ~1.3 / 2 A), the unit
-                                # of the positions of the DiT
-distogram_bins: 39              # the bins of the distogram loss (Pomelo has no distogram head: its weight stays 0)

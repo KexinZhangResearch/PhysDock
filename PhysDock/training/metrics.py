@@ -42,13 +42,7 @@ def sample_metrics(x: torch.Tensor, batch) -> dict:
         out["best_success"] = (lrmsd < 2).any().float()
         out["ligand_mse"] = aligned_mse(x, x_gt, atom_mask / 1000 + is_lig * 1000, is_lig).mean()
 
-        if "bond_index" in batch:                                                     # (the three-scale features: the bonds of the atoms)
-            n = atom_mask.shape[0]
-            bi, bj = batch["bond_index"][:, 0], batch["bond_index"][:, 1]
-            bonds = torch.zeros(n, n, dtype=x_gt.dtype, device=x_gt.device).index_put_((bi, bj), batch["bond_mask"].to(x_gt.dtype), accumulate=True)
-            bonds = (bonds + bonds.T).clamp(max=1) * is_lig[:, None] * is_lig[None, :]
-        else:
-            bonds = batch["token_bonds"][a2t][:, a2t] * is_lig[:, None] * is_lig[None, :]   # ligand atoms are tokens
+        bonds = batch["token_bonds"][a2t][:, a2t] * is_lig[:, None] * is_lig[None, :]   # ligand atoms are tokens
         if bonds.sum() > 0:
             angles = ((bonds @ bonds) > 0).float() * (1 - bonds) * (1 - torch.eye(len(bonds), device=bonds.device))
             mask = (bonds + angles).clamp(max=1)

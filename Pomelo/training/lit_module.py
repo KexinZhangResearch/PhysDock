@@ -59,8 +59,6 @@ class PomeloLitModule(L.LightningModule):
 
     # ------------------------------------------------------------------ training
     def training_step(self, batch, batch_idx):
-        if self.model.cuda_graphs:              # the compiled regions are CUDA graphs: a new step
-            torch.compiler.cudagraph_mark_step_begin()
         loss, logs = self.loss_fn(self.model(batch), batch)
         self.log("train/loss", logs.pop("loss"), prog_bar=True, batch_size=1)
         self.log_dict({f"train/{k}": v for k, v in logs.items()}, batch_size=1)

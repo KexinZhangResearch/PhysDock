@@ -19,7 +19,9 @@ class EMA(L.Callback):
     def __init__(self, decay: float = 0.999, warm_start: bool = True, eval_with_ema: bool = True) -> None:
         if not 0 <= decay <= 1:
             raise ValueError(f"EMA decay must be in [0, 1], got {decay}")
-        self.decay, self.warm_start, self.eval_with_ema = decay, warm_start, eval_with_ema
+        self.decay = decay
+        self.warm_start = warm_start
+        self.eval_with_ema = eval_with_ema
         self.weights = None             # {name: tensor} of the LightningModule state dict
         self.step = None                # global step of the last update
         self._backup = None             # training weights while the EMA weights are swapped in
@@ -71,4 +73,5 @@ class EMA(L.Callback):
 
     def on_load_checkpoint(self, trainer, pl_module, checkpoint) -> None:
         if "ema" in checkpoint:
-            self.weights, self.step = checkpoint["ema"]["weights"], checkpoint["ema"]["step"]
+            self.weights = checkpoint["ema"]["weights"]
+            self.step = checkpoint["ema"]["step"]

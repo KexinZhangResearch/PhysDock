@@ -32,10 +32,12 @@ class TextLog(L.Callback):
     """every `every` steps one line: the means of x_mse and smooth lDDT, the gradient norm before clipping, the time per step, the loss scale"""
 
     def __init__(self, every: int = 100) -> None:
-        self.every, self.rows = every, []
+        self.every = every
+        self.rows = []
 
     def on_train_start(self, trainer, module) -> None:
-        self.t0, self.start = time.time(), trainer.global_step
+        self.t0 = time.time()
+        self.start = trainer.global_step
 
     def on_before_optimizer_step(self, trainer, module, optimizer) -> None:
         grads = [p.grad for p in module.parameters() if p.grad is not None]
@@ -65,8 +67,7 @@ def main(cfg: DictConfig) -> None:
     half = cfg.trainer.precision in ("16-mixed", "bf16-mixed")
     if half and cfg.model.backend != "triton":
         module.model.set_attention_backend("efficient")           # half precision: the memory-efficient SDPA kernel (no [N, N] logits)
-    cuda_graphs = cfg.cuda_graphs and half                         # float32 (TF32): the capture of the backward graphs hung (torch 2.6)
-    module.model.prepare_training(compile=cfg.compile, checkpoint=cfg.checkpoint_blocks, cuda_graphs=cuda_graphs)
+    module.model.prepare_training(compile=cfg.compile, checkpoint=cfg.checkpoint_blocks)
     print(f"[train] Pomelo: {sum(p.numel() for p in module.model.parameters()) / 1e6:.1f}M parameters, {cfg.data.batch_size} structure(s) x "
           f"{cfg.model.num_augmentation_sample} noisy samples per step, lr {cfg.optim.lr}", flush=True)
 

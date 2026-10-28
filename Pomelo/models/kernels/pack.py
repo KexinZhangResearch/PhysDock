@@ -499,35 +499,33 @@ def _unpack_backward(ctx, grads):
 _unpack_fwd_op.register_autograd(_unpack_backward, setup_context=_unpack_setup)
 
 
-def qkv_pack(qkv: dict, pos: torch.Tensor, angles: torch.Tensor, q_norm, k_norm, heads: int, hmult: dict, eps: float = 1e-5, value_position: bool = True):
-    """qkv {kind: [B, N, (3,) W]} (TypedLinear outputs; the 0e may be wider: q | k | v first, then the gates of the attention, one projection), pos [B, N, 3],
-    angles [G, N, F] (G = 1: the structure of every sample, or B: one per sample) or [N, F] -> q, k, v [B, H, N, D] (the matmul dtype)"""
+def qkv_pack(qkv, pos: torch.Tensor, angles: torch.Tensor, q_norm, k_norm, heads: int, dims, eps: float = 1e-5, value_position: bool = True):
+    """qkv: the projections of the four kinds (0e, 0o, 1o, 1e) [B, N, (3,) W] (the 0e may be wider: q | k | v first, then the gates of the attention), pos
+    [B, N, 3], angles [G, N, F] (G = 1: the structure of every sample, or B), q_norm / k_norm: the scales of the four kinds, dims: the channels of the four
+    kinds in one head -> q, k, v [B, H, N, D] (the matmul dtype)"""
     B, N = pos.shape[:2]
-    dims = [hmult[k] for k in KINDS]
+    dims = list(dims)
     if dims[0] % 2:
         raise ValueError(f"qkv_pack needs an even number of 0e channels per head (the RoPE pairs), got {dims}")
     if heads & (heads - 1):
         raise ValueError(f"qkv_pack needs a power-of-two number of heads, got {heads}")
-    dev = qkv["0e"].device.type
-    dt = torch.get_autocast_dtype(dev) if torch.is_autocast_enabled(dev) else qkv["0e"].dtype     # the matmul dtype (the 0e bias promotes to float32)
-    ps = [qkv[k].reshape(B * N, *((3,) if k in ("1o", "1e") else ()), -1) for k in KINDS]
+    dev = qkv[0].device.type
+    dt = torch.get_autocast_dtype(dev) if torch.is_autocast_enabled(dev) else qkv[0].dtype     # the matmul dtype (the 0e bias promotes to float32)
+    ps = [x.reshape(B * N, *((3,) if i >= 2 else ()), -1) for i, x in enumerate(qkv)]
     ps = [p.to(dt).contiguous() if i or not p.is_contiguous() or p.dtype not in (dt, torch.float32) else p for i, p in enumerate(ps)]   # the 0e read as it is
-    qw = torch.cat([q_norm[k].float() for k in KINDS])
-    kw = torch.cat([k_norm[k].float() for k in KINDS])
+    qw, kw = torch.cat([w.float() for w in q_norm]), torch.cat([w.float() for w in k_norm])
     angles = angles.reshape(-1, N, angles.shape[-1])
     if angles.shape[0] not in (1, B):
         raise ValueError(f"angles of {angles.shape[0]} structures for {B} samples")
-    q, k, v = _pack_fwd_op(*ps, pos.detach().float().contiguous(), angles.detach().float().contiguous(), qw, kw, B, N, heads, dims, eps, value_position)
-    return q, k, v
+    return _pack_fwd_op(*ps, pos.detach().float().contiguous(), angles.detach().float().contiguous(), qw, kw, B, N, heads, dims, eps, value_position)
 
 
-def out_unpack(o: torch.Tensor, gates: torch.Tensor, pos: torch.Tensor, heads: int, hmult: dict, length: float, value_position: bool = True) -> dict:
-    """o [B, H, N, D], gate logits [B, N, G] (before the sigmoid, the kinds in order; may be a column range of a wider projection), pos [B, N, 3] ->
-    {kind: [B, N, (3,) H d_k]}"""
+def out_unpack(o: torch.Tensor, gates: torch.Tensor, pos: torch.Tensor, heads: int, dims, length: float, value_position: bool = True):
+    """o [B, H, N, D], gate logits [B, N, G] (before the sigmoid, the kinds in order; may be a column range of a wider projection), pos [B, N, 3] -> the four
+    kinds [B, N, (3,) H d_k]"""
     B, N = pos.shape[:2]
-    dims = [hmult[k] for k in KINDS]
     g = gates.reshape(B * N, gates.shape[-1])
     if g.stride(-1) != 1:
         g = g.contiguous()
-    ys = _unpack_fwd_op(o, g, pos.detach().float().contiguous(), N, heads, dims, float(length), value_position)
-    return {k: y.reshape(B, N, *y.shape[1:]) for k, y in zip(KINDS, ys)}
+    ys = _unpack_fwd_op(o, g, pos.detach().float().contiguous(), N, heads, list(dims), float(length), value_position)
+    return tuple(y.reshape(B, N, *y.shape[1:]) for y in ys)

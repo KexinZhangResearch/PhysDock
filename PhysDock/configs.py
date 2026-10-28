@@ -1,8 +1,5 @@
-"""Access to the Hydra configs in <repo>/configs from Python (outside of a @hydra.main script).
-
-The configs of the two models are apart: configs/physdock/{model/, features, data, loss, global}.yaml and configs/pomelo/{model/, features, data, loss,
-global}.yaml, composed by configs/train_physdock.yaml / configs/train_pomelo.yaml (each adds its own tree to the search path); configs/trainer/ is shared,
-configs/{infer,redocking,screening}.yaml are PhysDock's."""
+"""Access to the Hydra configs in <repo>/configs from Python (outside of a @hydra.main script): configs/physdock/{model/, features, data, loss, global}.yaml,
+composed by configs/train_physdock.yaml; configs/trainer/ and configs/{infer,redocking,screening}.yaml."""
 import os
 from pathlib import Path
 
@@ -16,7 +13,7 @@ if not OmegaConf.has_resolver("div"):                          # ${div:a,b} = a 
 
 
 def compose(config_name: str, overrides=()) -> DictConfig:
-    """Compose a config of configs/ (e.g. "train_physdock", "train_pomelo", "infer") with Hydra override strings."""
+    """Compose a config of configs/ (e.g. "train_physdock", "infer") with Hydra override strings."""
     from hydra import compose as hydra_compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
 
@@ -27,8 +24,8 @@ def compose(config_name: str, overrides=()) -> DictConfig:
 
 
 def model_config(name: str = "medium", overrides=(), family: str = "physdock") -> DictConfig:
-    """configs/<family>/model/<name>.yaml, resolved in the training config of the family. PhysDock: "medium" (the current structure), "released" (the
-    structure of the released parameters); Pomelo (family="pomelo"): "base", "tiny". Overrides e.g. ["model.encoder.no_blocks_pairformer=8"]."""
+    """configs/<family>/model/<name>.yaml, resolved in the training config of the family: "medium" (the current structure), "released" (the structure of
+    the released parameters). Overrides e.g. ["model.encoder.no_blocks_pairformer=8"]."""
     return compose(f"train_{family}", [f"model={name}", *overrides]).model
 
 

@@ -53,11 +53,7 @@ class PhysDockDataset(Dataset):
             if not d.is_dir():
                 raise FileNotFoundError(f"MSA feature directory not found: {d}")
         self.ccd = ccd if isinstance(ccd, CCDLibrary) else CCDLibrary(ccd)
-        if config is not None and config.multiscale:
-            from PhysDock.data.multiscale import MultiscaleFeaturizer
-            self.featurizer = MultiscaleFeaturizer(self.ccd, config, training)
-        else:
-            self.featurizer = SystemFeaturizer(self.ccd, msa_dir, uni_dir, config, training)
+        self.featurizer = SystemFeaturizer(self.ccd, msa_dir, uni_dir, config, training)
         self.config, self.training = self.featurizer.config, training
         self.sample_weights = None if sample_weights is None else torch.as_tensor(sample_weights, dtype=torch.double)
         self.on_error, self.max_retries = on_error, max_retries

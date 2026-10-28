@@ -42,17 +42,16 @@ SCALE_FLOOR = 1.0           # the smallest float16 loss scale
 
 
 
-
 class PhysDockLitModule(L.LightningModule):
     """
     Args:
-        model: model config (configs/physdock/model/<size>.yaml, or configs/pomelo/model/<size>.yaml with network "pomelo")
-        loss: loss config (configs/physdock/loss.yaml, configs/pomelo/loss.yaml)
+        model: model config (configs/physdock/model/<size>.yaml)
+        loss: loss config (configs/physdock/loss.yaml)
         optim: {lr, betas, eps, weight_decay, scheduler: {warmup_steps, start_decay_after, decay_every, decay_factor}}
         init_from: optional checkpoint to start from (params.pt, Lightning or Uni-Core checkpoint)
         val: {num_samples, steps} of the validation sampling
         grad_stats: "total", "module" or "parameter" (see module docstring)
-        network: "physdock" (PhysDock.models.model.PhysDock) or "pomelo" (PhysDock.pomelo.Pomelo, three scales), the same interface
+        network: "physdock" (PhysDock.models.model.PhysDock)
     """
 
     def __init__(self, model: dict, loss: dict, optim: dict, init_from: str = None, val: dict = None,
@@ -61,13 +60,9 @@ class PhysDockLitModule(L.LightningModule):
         if grad_stats not in ("total", "module", "parameter"):
             raise ValueError(f"grad_stats must be total, module or parameter, got {grad_stats!r}")
         self.save_hyperparameters(logger=False)         # the full run config is logged by scripts/train/train.py
-        if network == "pomelo":
-            from PhysDock.pomelo import Pomelo
-            self.model = Pomelo(**model)
-        elif network == "physdock":
-            self.model = PhysDock(**model)
-        else:
-            raise ValueError(f"network must be physdock or pomelo, got {network!r}")
+        if network != "physdock":
+            raise ValueError(f"network must be physdock, got {network!r}")
+        self.model = PhysDock(**model)
         if init_from:
             self.model.load_state_dict(load_checkpoint_state_dict(init_from, mmap=False))
         self.loss_fn = PhysDockLoss(**loss)
@@ -192,7 +187,6 @@ class PhysDockLitModule(L.LightningModule):
             from PhysDock.training.muon import MuonAdamW, split_parameters
             mu = self.optim.get("muon", {})
             groups = split_parameters(self.model, decay, getattr(self.model, "adamw_parameter", lambda n, p: min(p.shape) < 16))
-            groups[2]["params"] += [p for p in self.loss_fn.parameters() if p.requires_grad]      # EDM2's loss-weight MLP: AdamW, no weight decay
             optimizer = MuonAdamW(groups, lr=self.optim["lr"], betas=tuple(self.optim["betas"]), eps=self.optim["eps"], weight_decay=decay,
                                   momentum=mu.get("momentum", 0.95), nesterov=mu.get("nesterov", True), ns_steps=mu.get("ns_steps", 5),
                                   update_scale=mu.get("update_scale", 0.2))
@@ -201,7 +195,7 @@ class PhysDockLitModule(L.LightningModule):
                   f"tensors ({sum(p.numel() for g in groups[1:] for p in g['params']) / 1e6:.2f}M)", flush=True)
         elif kind == "adamw":
             groups = [{"params": [p for p in params if p.ndim >= 2], "weight_decay": decay},        # weight matrices
-                      {"params": [p for p in params if p.ndim < 2] + [p for p in self.loss_fn.parameters() if p.requires_grad], "weight_decay": 0.0}]
+                      {"params": [p for p in params if p.ndim < 2], "weight_decay": 0.0}]           # biases, norm scales, other vectors
             optimizer = torch.optim.AdamW(groups, lr=self.optim["lr"], betas=tuple(self.optim["betas"]), eps=self.optim["eps"],
                                           fused=self.device.type == "cuda" and self.trainer.precision != "16-mixed")    # 16-mixed: Lightning unscales before clipping
         else:

@@ -1,14 +1,14 @@
 # Pomelo (Pomelo.models.Pomelo): atoms -> fragments (rigid groups) -> conformers, a U-Net of equivariant transformers a -> f -> s -> f -> a with skips,
 # every attention global with the distance of the noisy sample; no time input (flow matching), Peri-LN, RMS norms. The channels of every kind
-# even / odd / polar / axial (0e / 0o / 1o / 1e, 6 : 1 : 2 : 1); a head 24 / 4 / 8 / 4 = 64 numbers.
+# 0e / 0o / 1o / 1e (6 : 1 : 2 : 1); a head 24 / 4 / 8 / 4 = 64 numbers.
 sigma_data: ${sigma_data}
 num_augmentation_sample: 48     # noisy samples per step: of one structure (data.batch_size 1) or one of each of 48 structures (data.batch_size 48)
 backend: torch                  # the attention: torch (SDPA) | triton (Pomelo.models.kernels)
 
 encoder:
-  c_atom: {even: 96, odd: 16, polar: 32, axial: 16}       # 256 numbers per atom
-  c_frag: {even: 192, odd: 32, polar: 64, axial: 32}      # 512 per fragment
-  c_conf: {even: 384, odd: 64, polar: 128, axial: 64}     # 1024 per conformer
+  c_atom: {"0e": 96, "0o": 16, "1o": 32, "1e": 16}       # 256 numbers per atom
+  c_frag: {"0e": 192, "0o": 32, "1o": 64, "1e": 32}      # 512 per fragment
+  c_conf: {"0e": 384, "0o": 64, "1o": 128, "1e": 64}     # 1024 per conformer
   rounds_atom: 2                # message passing along the bonds
   rounds_frag: 2                # along the bonds between fragments
   rounds_conf: 1                # along the bonds between conformers (the peptide bonds)
@@ -20,7 +20,7 @@ decoder:
   c_atom: ${..encoder.c_atom}
   c_frag: ${..encoder.c_frag}
   c_conf: ${..encoder.c_conf}
-  head: {even: 24, odd: 4, polar: 8, axial: 4}            # one attention head (every scale); the heads: the width / 64
+  head: {"0e": 24, "0o": 4, "1o": 8, "1e": 4}            # one attention head (every scale); the heads: the width / 64
   heads_atom: 4
   heads_frag: 8
   heads_conf: 16

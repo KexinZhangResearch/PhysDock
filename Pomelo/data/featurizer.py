@@ -188,7 +188,8 @@ class ComponentGraph:
         n_full, n = len(mask), len(present)
         local = -np.ones(n_full, dtype=np.int64)
         local[present] = np.arange(n)
-        self.atoms, self.n = present, n
+        self.atoms = present
+        self.n = n
         ref = np.array(conf.ref_feat[:, :3], dtype=np.float64)
         for a, b in REF_SWAPS.get(ccd, ()):
             i, j = conf.index(a), conf.index(b)
@@ -262,10 +263,13 @@ class Featurizer:
     the crop centre, the template, the random settings of training) as SystemFeaturizer; the MSA is not read."""
 
     def __init__(self, ccd: CCDLibrary, config: FeatureConfig = None, training: bool = False, cache_size: int = 8192) -> None:
-        self.ccd, self.config, self.training = ccd, config if config is not None else FeatureConfig(), training
+        self.ccd = ccd
+        self.config = config if config is not None else FeatureConfig()
+        self.training = training
         if training and self.config.crop_size is None:
             raise ValueError("training needs crop_size (features are padded to the crop sizes)")
-        self._graphs, self.cache_size = OrderedDict(), cache_size
+        self._graphs = OrderedDict()
+        self.cache_size = cache_size
 
     def budgets(self) -> dict:
         cfg = self.config

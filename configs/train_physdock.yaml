@@ -1,4 +1,4 @@
-# PhysDock training (configs/physdock: model/, features, data, loss, global; trainer/ is shared with configs/train_pomelo.yaml).
+# PhysDock training (configs/physdock: model/, features, data, loss, global).
 # python scripts/train/train.py [overrides], e.g.
 #   python scripts/train/train.py trainer=ddp                          # all GPUs of the node
 #   python scripts/train/train.py model=toy trainer.max_steps=200 data.samples_per_epoch=100     (quick test)

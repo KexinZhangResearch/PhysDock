@@ -89,10 +89,9 @@ class Diffuser:
 
     @torch.no_grad()
     def noising(self, x: torch.Tensor, atom_mask: torch.Tensor, num_samples: int):
-        """x: [N_atom, 3] clean (or [B, N_atom, 3]: B = 1, or B = num_samples structures, one sample each), atom_mask: [N_atom] (or [B, N_atom]) ->
-        (z [S, N_atom, 3] noised + randomly rotated/shifted, t [S])"""
+        """x: [N_atom, 3] clean, atom_mask: [N_atom] -> (z [S, N_atom, 3] noised + randomly rotated/shifted, t [S])"""
         t = self.to_time(self.time_sampler((num_samples,), x.dtype, x.device))
-        x = (x[None] if x.dim() == 2 else x).expand(num_samples, *x.shape[-2:])
+        x = x[None].repeat([num_samples, 1, 1])
         e = torch.normal(0, 1, size=x.shape, dtype=x.dtype, device=x.device)
         return centre_random_augmentation(self.diffuse(x, e, t), atom_mask, s=self.trans_scale), t
 

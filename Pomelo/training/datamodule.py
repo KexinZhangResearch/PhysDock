@@ -32,9 +32,17 @@ class PomeloDataModule(L.LightningDataModule):
     def __init__(self, features: dict, val_features: dict, root: str, samples_per_epoch: int, batch_size: int = 1, num_workers: int = 8,
                  num_val_systems: int = 32, val_num_workers: int = 2, ccd: str = None, seed: int = 0, systems: str = None) -> None:
         super().__init__()
-        self.features, self.val_features = FeatureConfig(**features), FeatureConfig(**val_features)
-        self.root, self.samples_per_epoch, self.batch_size, self.num_workers = Path(root), samples_per_epoch, batch_size, num_workers
-        self.num_val_systems, self.val_num_workers, self.ccd_path, self.seed, self.systems = num_val_systems, val_num_workers, ccd, seed, systems
+        self.features = FeatureConfig(**features)
+        self.val_features = FeatureConfig(**val_features)
+        self.root = Path(root)
+        self.samples_per_epoch = samples_per_epoch
+        self.batch_size = batch_size
+        self.num_workers = num_workers
+        self.num_val_systems = num_val_systems
+        self.val_num_workers = val_num_workers
+        self.ccd_path = ccd
+        self.seed = seed
+        self.systems = systems
         self.train_set = self.val_set = None
 
     def setup(self, stage: str = None) -> None:

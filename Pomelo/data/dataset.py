@@ -38,9 +38,11 @@ class PomeloDataset(Dataset):
             raise ValueError(f"{len(sample_weights)} sample weights for {len(self.entries)} entries")
         self.ccd = ccd if isinstance(ccd, CCDLibrary) else CCDLibrary(ccd)
         self.featurizer = Featurizer(self.ccd, config, training)
-        self.config, self.training = self.featurizer.config, training
+        self.config = self.featurizer.config
+        self.training = training
         self.sample_weights = None if sample_weights is None else torch.as_tensor(sample_weights, dtype=torch.double)
-        self.on_error, self.max_retries = on_error, max_retries
+        self.on_error = on_error
+        self.max_retries = max_retries
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -113,7 +115,8 @@ class WeightedDistributedSampler(torch.utils.data.Sampler):
         self.rank = torch.distributed.get_rank() if dist else 0
         self.world_size = torch.distributed.get_world_size() if dist else 1
         self.num_samples = -(-num_samples // self.world_size)
-        self.seed, self.epoch = seed, 0
+        self.seed = seed
+        self.epoch = 0
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch

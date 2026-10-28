@@ -10,7 +10,7 @@ The factor 0.2 sqrt(max(m, n)) is the conversion of the learning rate: an orthog
 RMS to 0.2, the RMS of a typical AdamW update; Muon then uses the learning rate and the weight decay of AdamW unchanged (one lr for both groups, the same
 schedule). AdamW is the plain one (torch.optim.AdamW, decoupled weight decay, bias correction).
 
-The matrices of one shape are orthogonalised together (a batched matmul per Newton-Schulz step): Pomelo has ~650 matrices but few distinct shapes.
+The matrices of one shape are orthogonalised together (a batched matmul per Newton-Schulz step): a network with ~650 matrices but few distinct shapes.
 """
 from collections import defaultdict
 from typing import Iterable

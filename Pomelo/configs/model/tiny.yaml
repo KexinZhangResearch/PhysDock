@@ -5,9 +5,9 @@ defaults:
 
 num_augmentation_sample: 4
 encoder:
-  c_atom: {even: 48, odd: 8, polar: 16, axial: 8}
-  c_frag: {even: 48, odd: 8, polar: 16, axial: 8}
-  c_conf: {even: 48, odd: 8, polar: 16, axial: 8}
+  c_atom: {"0e": 48, "0o": 8, "1o": 16, "1e": 8}
+  c_frag: {"0e": 48, "0o": 8, "1o": 16, "1e": 8}
+  c_conf: {"0e": 48, "0o": 8, "1o": 16, "1e": 8}
   rounds_atom: 1
   rounds_frag: 1
   rounds_conf: 1

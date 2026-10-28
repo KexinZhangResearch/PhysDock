@@ -137,12 +137,11 @@ def centre_random_augmentation(x: torch.Tensor, atom_mask: torch.Tensor, s: floa
     """Centre on the masked mean, random rotation, random translation N(0, s^2) per sample, in float32 (a bf16
     rotation moves the atoms by ~0.06 Angstrom, the size of the smallest noise level).
 
-    x: [S, N, 3], atom_mask: [N] (or [S, N] / [1, N]: the atoms of every sample) -> [S, N, 3] float32
+    x: [S, N, 3], atom_mask: [N] -> [S, N, 3] float32
     """
     with torch.autocast(x.device.type, enabled=False):
         x, atom_mask = x.float(), atom_mask.float()
-        m = atom_mask if atom_mask.dim() == 2 else atom_mask[None]
-        x = x - torch.sum(x * m[..., None], dim=-2, keepdim=True) / torch.sum(m, dim=-1)[:, None, None]
+        x = x - torch.sum(x * atom_mask[None, :, None], dim=-2, keepdim=True) / torch.sum(atom_mask)
         R = uniform_random_rotation(x.shape[:-2], device=x.device)
         x = torch.einsum("...ij,...kj->...ki", R, x)
         return x + s * torch.normal(mean=0, std=1, size=x.shape[:-2] + (3,), device=x.device, dtype=x.dtype)[..., None, :]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train PhysDock or Pomelo with Lightning (configs/train_physdock.yaml, configs/train_pomelo.yaml; logs to wandb, run `wandb login` once).
+"""Train PhysDock with Lightning (configs/train_physdock.yaml; logs to wandb, run `wandb login` once).
 
     python scripts/train/train.py                                   # medium size (the current structure), 1 GPU
     python scripts/train/train.py trainer=ddp                       # all GPUs of the node
@@ -8,8 +8,6 @@
     python scripts/train/train.py hydra.run.dir=logs/train/<run>   # a fixed run directory: started again, the run resumes from its newest checkpoint
     python scripts/train/train.py ckpt_path=<file>.ckpt             # resume this checkpoint
     python scripts/train/train.py compile=true logger.offline=true  # torch.compile, wandb offline (wandb sync later)
-    python scripts/train/train.py --config-name train_pomelo        # Pomelo (PhysDock/pomelo, configs/pomelo), 6:1:2:1
-    python scripts/train/train.py --config-name train_pomelo model.backend=triton compile=true
 (scripts/train/launch.sh starts it under torchrun, on one or several nodes, and restarts it after a crash)
 """
 import os
@@ -32,7 +30,6 @@ from PhysDock.configs import to_dict  # noqa: E402
 from PhysDock.models.primitives import set_checkpointing  # noqa: E402
 from PhysDock.utils.precision import set_matmul_precision  # noqa: E402
 from PhysDock.training import EMA, PhysDockDataModule, PhysDockLitModule, compile_training  # noqa: E402
-from PhysDock.training.compile import _compile_method  # noqa: E402
 from PhysDock.training.resume import NewestCheckpoint, latest_checkpoint, wandb_online, wandb_run_id  # noqa: E402
 
 
@@ -80,21 +77,11 @@ def main(cfg: DictConfig) -> None:
                                     **to_dict(cfg.data))
     module = PhysDockLitModule(model=to_dict(cfg.model), loss=to_dict(cfg.loss), optim=optim,
                                init_from=cfg.init_from, val=to_dict(cfg.val), grad_stats=cfg.grad_stats, network=cfg.network)
-    if cfg.network == "pomelo":                                  # its own stacks, compiled per block
-        if cfg.trainer.precision in ("16-mixed", "bf16-mixed") and module.model.kernel_backend != "triton":
-            module.model.set_attention_backend("efficient", "efficient")      # half precision: the memory-efficient SDPA kernel (no [N, N] logits)
-        cuda_graphs = cfg.get("cuda_graphs", False) and cfg.trainer.precision in ("16-mixed", "bf16-mixed")
-        if cfg.get("cuda_graphs", False) and not cuda_graphs:          # float32 (TF32): the capture of the backward graphs hung (minutes to never, torch 2.6)
-            print(f"[train] cuda_graphs off at precision {cfg.trainer.precision} (only with 16-mixed / bf16-mixed)", flush=True)
-        module.model.prepare_training(compile=cfg.compile, checkpoint_blocks=cfg.checkpoint_blocks, cuda_graphs=cuda_graphs)
-        if cfg.compile:
-            _compile_method(module.loss_fn, "terms")
-    else:
-        if cfg.trainer.precision == "16-mixed":
-            module.model.dit.half = True                         # float16: the whole network under autocast (the decoder too), the loss in float32
-        set_checkpointing(module.model, to_dict(cfg.checkpointing))
-        if cfg.compile:
-            compile_training(module.model, module.loss_fn)      # region by region, memory as eager
+    if cfg.trainer.precision == "16-mixed":
+        module.model.dit.half = True                         # float16: the whole network under autocast (the decoder too), the loss in float32
+    set_checkpointing(module.model, to_dict(cfg.checkpointing))
+    if cfg.compile:
+        compile_training(module.model, module.loss_fn)      # region by region, memory as eager
     print(f"[train] {type(module.model).__name__}: {sum(p.numel() for p in module.model.parameters()) / 1e6:.1f}M parameters", flush=True)
 
     ckpt_dir = os.path.join(cfg.output_dir, "checkpoints")

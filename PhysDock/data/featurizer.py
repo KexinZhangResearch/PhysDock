@@ -66,8 +66,6 @@ class FeatureConfig:
     use_sym_id: bool = True                     # False: sym_id is 0
     use_template: bool = True                   # False: no self-template (templ_mask 0, templ_feat 0), in training and at inference
     augment_ref_pos: bool = True                # False: the reference conformers in their library frame (SimpleFold), not rotated and shifted per conformer
-    multiscale: bool = False                    # True: the three-scale features of Pomelo (PhysDock.data.multiscale.MultiscaleFeaturizer; no MSA)
-    fragment_crop_size: Optional[int] = None    # multiscale: max fragments of a crop (None: atom_crop_size // 2)
     train_pocket_type_atom_ratio: float = 0.5
     train_pocket_cutoff_ligand_min: float = 6.0
     train_pocket_cutoff_ligand_max: float = 12.0
