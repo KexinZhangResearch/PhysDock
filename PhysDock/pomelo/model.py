@@ -2,7 +2,8 @@
 PhysDock's training (PhysDockLitModule, the data module, PhysDockLoss, the EMA, the optimiser and its schedule) and its sampler run it unchanged:
 forward(batch) -> {x_gt, x_denoised, x_hat, t_hat, stream_rms}, sample_diffusion(batch, ...).
 
-What is PhysDock's: the diffuser (PhysDock.models.diffusion, built from the `diffusion` section of the model config: EDM, the training noise ln t ~ N(-1.2, 1.5^2), the
+What is PhysDock's: the diffuser (PhysDock.models.diffusion, built from the `diffusion` section of the model config: flow matching only for Pomelo (type
+linear), the training noise-to-signal ratio ln s ~ N(-1.2, 1.5^2), the
 noising of num_augmentation_sample samples with PhysDock's random rotation and translation, the preconditioning, the AF3 sampler). What is Pomelo's: the encoder
 (PhysDock.pomelo.encoders) and the decoder (PhysDock.pomelo.decoders). The random rotation of the noising is kept: for an equivariant network it changes nothing, and it
 keeps the training process the same as PhysDock's.
@@ -29,7 +30,7 @@ class Pomelo(nn.Module):
         backend: "torch" or "triton": the attention kernels of PhysDock.pomelo.kernels (the TypedTransition kernel is slower than compiled torch: opt-in,
             set_kernel_backend)
         xm_k: the noisy samples in groups of xm_k that share the noise level and differ in the noise (and the augmentation): the groups of the group
-            losses of PhysDockLoss (group_loss: best-of-K, group-relative weights); 1: off
+            loss of PhysDockLoss (best-of-K, xm_k); 1: off
     """
 
     def __init__(self, num_augmentation_sample: int, encoder, decoder, diffusion, sigma_data: float, backend: str = "torch", xm_k: int = 1) -> None:
@@ -41,6 +42,8 @@ class Pomelo(nn.Module):
         if num_augmentation_sample % xm_k:
             raise ValueError(f"num_augmentation_sample {num_augmentation_sample} is not a multiple of xm_k {xm_k}")
         self.xm_k = xm_k
+        if diffusion.get("type") != "linear":                # Pomelo trains flow matching only (PhysDock keeps EDM: PhysDock.models.model)
+            raise ValueError(f"Pomelo supports diffusion.type linear (flow matching) only, got {diffusion.get('type')!r}")
         self.diffuser = build_diffuser(diffusion)
         self.diffusion_conditioning = ConditionEncoder(**encoder)
         self.dit = AllAtomDecoder(**decoder)

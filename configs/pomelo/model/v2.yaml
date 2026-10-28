@@ -1,0 +1,22 @@
+# Pomelo v2 (PhysDock.pomelo.model_v2.PomeloV2): the plain decoder of r6121_plain, smaller (8 token blocks), after a looped encoder: ConditionEncoder, then a
+# loop transformer over the atom and token conditions (0e, 0o) with the same weights in every step, semi-local attention (own chain within `window`
+# residues, every other chain visible: a ligand sees every residue), once per structure.
+defaults:
+  - r6121_plain
+  - _self_
+
+arch: v2
+loop_encoder:
+  loops: 4                      # steps of the loop (the same weights in every step) outside training; a test-time knob (sample_cases --set loop_encoder.loops=8)
+  loops_train: null             # null: `loops` in training; [lo, hi]: the steps of every training forward drawn from lo .. hi (an iterable rule)
+  grad_loops: null              # null: the gradient through every step; n: only the last n
+  no_blocks_atom: 1             # in one step: atom blocks, then pool, token blocks, unpool
+  no_blocks_token: 2
+  no_heads_atom: 4
+  no_heads_token: 16
+  c_head: {"0e": 24, "0o": 8}   # one head of q, k, v
+  window: 4                     # |residue index difference| <= window on the same chain (8 neighbours); other chains: all
+  backend: flex                 # flex (FlexAttention, block-sparse mask) | torch (SDPA, dense mask: the reference)
+
+decoder:
+  no_blocks_dit: 8              # (r6121: 12)

@@ -16,10 +16,4 @@ distogram:
   no_bins: ${global.distogram_bins}
 lddt_backend: triton            # smooth lDDT by the Triton kernels of PhysDock.pomelo.kernels.lddt (the same terms; 7.8 -> 2.4 ms per step)
 xm_k: ${model.xm_k}                # the group size of the model's noising (model.xm_k); 1: no group loss
-group_loss:                     # (xm_k > 1) how the samples of a group are trained on (PhysDock.models.loss.PhysDockLoss)
-  mode: xm                      # xm: best-of-K (only the best of every group) | grpo: group-relative advantage weights (+ repulsion of the losers)
-  std_floor: 0.02               # grpo: the smallest group std of the losses in the advantage (near-identical candidates: no fake advantages)
-  adv_clip: 3.0                 # grpo: advantages clipped to +- this
-  repel: 0.0                    # grpo: weight of the hinge pushing negative-advantage samples off the group winner (0: off)
-  margin: 0.25                  # grpo: the hinge's RMSD margin (units of sigma_data: 0.25 = 4 Angstrom)
 adaptive_weight: false          # EDM2's learned per-noise-level loss weight (PhysDock.models.loss.AdaptiveLossWeight); true: on

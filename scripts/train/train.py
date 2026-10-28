@@ -61,7 +61,10 @@ class TextLog(L.Callback):
             h = torch.stack(self.rows).mean(0).tolist()
             scaler = getattr(trainer.precision_plugin, "scaler", None)
             scale = f"  loss scale {scaler.get_scale():.0f}" if scaler is not None and scaler.is_enabled() else ""
-            print(f"step {step} x_mse {h[0]:.4f} slddt {h[1]:.4f} gnorm(pre-clip) {h[2]:.1f}  {(time.time() - self.t0) / max(1, step - self.start):.2f} s/step{scale}", flush=True)
+            loop = ""
+            if "train/loop_delta_last" in m:                          # PomeloV2: the loop of the last step (steps, relative change of the first / last step)
+                loop = f"  loop n {m['train/loop_n']:.0f} delta {float(m['train/loop_delta_first']):.3f}->{float(m['train/loop_delta_last']):.3f}"
+            print(f"step {step} x_mse {h[0]:.4f} slddt {h[1]:.4f} gnorm(pre-clip) {h[2]:.1f}  {(time.time() - self.t0) / max(1, step - self.start):.2f} s/step{scale}{loop}", flush=True)
 
 
 @hydra.main(config_path="../../configs", config_name="train_physdock", version_base="1.3")

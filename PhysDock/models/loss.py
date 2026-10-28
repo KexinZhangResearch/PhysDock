@@ -130,19 +130,14 @@ class PhysDockLoss(nn.Module):
             L_i / exp(u(s_i)) + u(s_i); the logged terms stay unweighted
         xm_k: the group size K of the group losses: the S samples come in groups of K consecutive ones that share the noise level (the model's noising,
             group_size, the same K). 1: off
-        group_loss: how the samples of a group are trained on (xm_k > 1; only under gradients; the logged terms: every sample, comparable with xm_k 1):
-            mode "xm": best-of-K (Explorative Modeling, Gladstone, Ji, Du 2026, arXiv 2607.27372): only the sample with the lowest weighted loss of every
-                group is trained on (the loss minimiser is a data sample, not the mean of the modes)
-            mode "grpo": group-relative weights (GRPO's advantage, on the regression losses of one denoising step, no trajectory): A_i =
-                -(L_i - mean L) / max(std L, std_floor) within the group (clipped to +- adv_clip); every sample's loss weighted by w_i ~ max(A_i, 0)
-                (normalised to the group size: the scale of an ordinary step), and, with repel > 0, the samples of negative advantage pushed apart from the
-                group's winner by a hinge repel * |A_i| * max(0, margin - rmsd(x_i, x_win)) (the winner detached: a loser is moved off the winner's mode,
-                never away from the data)
+            xm_k > 1 (under gradients only): best-of-K (Explorative Modeling, Gladstone, Ji, Du 2026, arXiv 2607.27372): only the sample with the
+            lowest weighted loss of every group is trained on (the loss minimiser is a data sample, not the mean of the modes); the logged terms: every
+            sample (comparable with xm_k 1)
     """
 
     def __init__(self, sigma_data: float, weights, alpha_ligand: float, ligand_align_weight: float,
                  max_clamp_distance: float, distogram, align_grad: bool = True, lddt_backend: str = "torch", xm_k: int = 1,
-                 adaptive_weight: bool = False, group_loss=None) -> None:
+                 adaptive_weight: bool = False) -> None:
         super().__init__()
         self.sigma_data = sigma_data
         self.weights = dict(weights)
@@ -155,12 +150,6 @@ class PhysDockLoss(nn.Module):
             raise ValueError(f"lddt_backend must be torch or triton, got {lddt_backend!r}")
         self.lddt_backend = lddt_backend
         self.xm_k = int(xm_k)
-        g = dict(group_loss or {})
-        self.group_mode = g.get("mode", "xm")
-        if self.group_mode not in ("xm", "grpo"):
-            raise ValueError(f"group_loss.mode must be xm or grpo, got {self.group_mode!r}")
-        self.std_floor, self.adv_clip = float(g.get("std_floor", 0.02)), float(g.get("adv_clip", 3.0))
-        self.repel, self.margin = float(g.get("repel", 0.0)), float(g.get("margin", 0.25))
         self.adaptive = AdaptiveLossWeight() if adaptive_weight else None
 
     def forward(self, outputs, batch):
@@ -179,8 +168,6 @@ class PhysDockLoss(nn.Module):
         if self.xm_k > 1 and torch.is_grad_enabled():
             if self.adaptive is not None:
                 raise ValueError("adaptive_weight and xm_k > 1 together are not supported")
-            if self.group_mode == "grpo":
-                return self._grpo_forward(outputs, batch)
             per_sample = self.per_sample_terms(outputs, batch)           # best-of-K: train on the best sample of every group
             outputs = self._winners(outputs, per_sample)
         if self.adaptive is not None and torch.is_grad_enabled():
@@ -200,47 +187,6 @@ class PhysDockLoss(nn.Module):
             total = torch.zeros((), device=device, requires_grad=True)
         logs["loss"] = total.detach().clone()
         return total, logs
-
-    @torch.no_grad()
-    def group_advantages(self, score: torch.Tensor):
-        """score [S] (lower is better) in groups of xm_k -> (advantages A [S], the index of every group's best sample [G])"""
-        k = self.xm_k
-        sc = torch.nan_to_num(score.float(), nan=float("inf"), posinf=float("inf"))
-        g = sc.view(-1, k)
-        finite = torch.isfinite(g)
-        mean = torch.where(finite, g, 0).sum(1, keepdim=True) / finite.sum(1, keepdim=True).clamp(min=1)
-        var = torch.where(finite, (g - mean) ** 2, 0).sum(1, keepdim=True) / finite.sum(1, keepdim=True).clamp(min=1)
-        std = var.sqrt().clamp(min=self.std_floor)
-        adv = torch.where(finite, -(g - mean) / std, -self.adv_clip).clamp(-self.adv_clip, self.adv_clip)
-        best = g.argmin(1) + torch.arange(g.shape[0], device=g.device) * k
-        return adv.flatten(), best
-
-    def _grpo_forward(self, outputs, batch):
-        """the GRPO-style group loss (see group_loss): per-sample losses with gradient, weighted by the clipped positive group advantages (normalised to
-        the group size), plus the repulsion of the negative-advantage samples from the group winner"""
-        per = self.sample_terms(outputs, batch)                            # {name: [S]} with gradient
-        logs = {k: v.detach().mean() for k, v in per.items()}
-        total_i = sum(self.weights.get(k, 0.) * v for k, v in per.items())
-        adv, best = self.group_advantages(total_i.detach())
-        k = self.xm_k
-        pos = adv.clamp(min=0).view(-1, k)
-        w = pos / pos.sum(1, keepdim=True).clamp(min=1e-12) * k            # a group of equal samples (A = 0): every weight 1
-        w = torch.where(pos.sum(1, keepdim=True) > 0, w, torch.ones_like(w)).flatten()
-        ok = torch.isfinite(total_i)
-        loss = (torch.where(ok, total_i, torch.zeros_like(total_i)) * w * ok).sum() / ok.sum().clamp(min=1)
-        logs["grpo_weight_max"] = w.max().detach()
-        if self.repel > 0:
-            x = outputs["x_denoised"].float()
-            am = batch["atom_mask"].float()
-            win = best.repeat_interleave(k)                                 # the winner of every sample's group
-            d = ((x - x[win].detach()).square().sum(-1) * am).sum(-1) / am.sum().clamp(min=1)
-            rmsd = (d + 1e-8).sqrt()                                        # normalised units (sigma_data)
-            neg = (-adv).clamp(min=0) * (torch.arange(x.shape[0], device=x.device) != win)
-            rep = (neg * torch.relu(self.margin - rmsd)).sum() / ok.sum().clamp(min=1)
-            loss = loss + self.repel * rep
-            logs["grpo_repel"] = rep.detach()
-        logs["loss"] = loss.detach()
-        return loss, logs
 
     def _adaptive_forward(self, outputs, batch):
         """the loss with EDM2's learned weight: the per-sample weighted total of the terms, L_i / exp(u_i) + u_i, averaged over the samples"""

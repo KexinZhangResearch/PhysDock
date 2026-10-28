@@ -10,7 +10,7 @@ defaults:
 sigma_data: ${global.sigma_data}
 num_augmentation_sample: 48     # noisy samples per structure in training
 backend: torch                  # attention: torch (SDPA) | triton (PhysDock.pomelo.kernels; same matmul precision as torch)
-xm_k: 1                         # the 48 samples in groups of xm_k sharing t, differing in the noise: the groups of loss.group_loss (best-of-K, GRPO-style); 1: off
+xm_k: 1                         # the 48 samples in groups of xm_k sharing t, differing in the noise: the groups of the best-of-K loss (PhysDockLoss xm_k); 1: off
 
 encoder:                        # ConditionEncoder: PhysDock's features -> the conditions of the DiT, once per structure
   c_a: {"0e": 96, "0o": 16, "1o": 32, "1e": 16}       # atom stream: the scalar kinds (0e, 0o) of it are the atom conditions
@@ -53,7 +53,7 @@ diffusion:
   # flow matching, as PhysDock2 (PhysDock.models.diffusion.LinearDiffuser): z = (1 - t) x + t e, the network predicts the velocity e - x (x = z - t v).
   # The time comes from the noise-to-signal ratio s: ln(s) ~ N(mean, std^2) as EDM, t = s / (1 + s) (not a logit-normal t); the loss weights the x-space
   # error by the EDM weight of s, (1 + s^2) / (3 s^2) (PhysDock.models.loss.edm_weight; in v-space (1 + s^2) / (3 (1 + s)^2) in [1/6, 1/3]): the same
-  # distribution of s, weight and error as EDM, so the losses compare directly. EDM: model=r6121_edm
+  # distribution of s, weight and error as EDM, so the losses compare directly. (Pomelo trains flow matching only.)
   type: linear
   trans_scale: ${div:1.0,${global.sigma_data}}  # random translation std of the training samples: 1 Angstrom
   time_sampler:                   # training noise-to-signal ratios: ln(s) ~ N(mean, std^2)
