@@ -80,7 +80,7 @@ def main(cfg: DictConfig) -> None:
                                     **to_dict(cfg.data))
     module = PhysDockLitModule(model=to_dict(cfg.model), loss=to_dict(cfg.loss), optim=optim,
                                init_from=cfg.init_from, val=to_dict(cfg.val), grad_stats=cfg.grad_stats, network=cfg.network)
-    if cfg.network == "pomelo":                                  # its own blocks (no Stack), compiled per block
+    if cfg.network in ("pomelo", "pomelo_v2"):                   # its own blocks (no Stack), compiled per block
         if cfg.trainer.precision in ("16-mixed", "bf16-mixed") and module.model.kernel_backend != "triton":
             module.model.set_attention_backend("efficient", "efficient")      # half precision: the memory-efficient SDPA kernel (no [N, N] logits)
         cuda_graphs = cfg.get("cuda_graphs", False) and cfg.trainer.precision in ("16-mixed", "bf16-mixed")

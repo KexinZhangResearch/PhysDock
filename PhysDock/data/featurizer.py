@@ -66,6 +66,8 @@ class FeatureConfig:
     use_sym_id: bool = True                     # False: sym_id is 0
     use_template: bool = True                   # False: no self-template (templ_mask 0, templ_feat 0), in training and at inference
     augment_ref_pos: bool = True                # False: the reference conformers in their library frame (SimpleFold), not rotated and shifted per conformer
+    multiscale: bool = False                    # True: the three-scale features of Pomelo v2 (PhysDock.data.multiscale.MultiscaleFeaturizer; no MSA)
+    fragment_crop_size: Optional[int] = None    # multiscale: max fragments of a crop (None: atom_crop_size // 2)
     esm_dir: Optional[str] = None               # per-residue protein language model embeddings <esm_dir>/<md5>.npy [L, D] (scripts/prepare/esm_embeddings.py) as the
                                                 # token feature esm_feat [Nt, D] (0 for every non-protein token); None: off
     train_pocket_type_atom_ratio: float = 0.5

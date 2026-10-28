@@ -114,6 +114,8 @@ class Pomelo(nn.Module):
         orthogonalisation)"""
         return name.startswith(Pomelo.ADAMW_PREFIXES) or name.endswith(Pomelo.ADAMW_SUFFIXES) or min(p.shape) < 16
 
+    REGIONS = ("inputs", "to_tokens", "to_atoms", "heads")         # the parts of the decoder between the DiTs (compiled as regions of their own)
+
     def blocks(self):
         """every TypedDiTBlock: atom DiT encoder, token DiT, atom DiT decoder"""
         return [*self.dit.atom_dit_encoder.blocks, *self.dit.token_dit.blocks, *self.dit.atom_dit_decoder.blocks]
@@ -152,5 +154,5 @@ class Pomelo(nn.Module):
             wrap(block, "forward", torch.compile(block.forward, dynamic=False, mode=mode) if compile else block.forward, checkpoint_blocks)
         if compile:
             wrap(self.diffusion_conditioning, "forward", torch.compile(self.diffusion_conditioning.forward, dynamic=False))
-            for name in ("inputs", "to_tokens", "to_atoms", "heads"):
+            for name in self.REGIONS:
                 wrap(self.dit, name, torch.compile(getattr(self.dit, name), dynamic=False, mode=mode))
