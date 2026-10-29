@@ -124,7 +124,7 @@ class PomeloLitModule(L.LightningModule):
             groups = split_parameters(self.model, decay, Pomelo.adamw_parameter)
             optimizer = MuonAdamW(groups, lr=self.optim["lr"], betas=tuple(self.optim["betas"]), eps=self.optim["eps"], weight_decay=decay,
                                   momentum=mu.get("momentum", 0.95), nesterov=mu.get("nesterov", True), ns_steps=mu.get("ns_steps", 5),
-                                  update_scale=mu.get("update_scale", 0.2))
+                                  update_scale=mu.get("update_scale", 0.2), graph=mu.get("graph", True) and self.device.type == "cuda")
         elif kind == "adamw":
             params = [p for p in self.model.parameters() if p.requires_grad]
             groups = [{"params": [p for p in params if p.ndim >= 2], "weight_decay": decay}, {"params": [p for p in params if p.ndim < 2], "weight_decay": 0.0}]

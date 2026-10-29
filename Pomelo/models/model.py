@@ -93,7 +93,8 @@ class Pomelo(nn.Module):
 
     def prepare_training(self, compile: bool = True, checkpoint: bool = False) -> None:
         """torch.compile of the training step region by region (as PhysDock.training.compile): one compiled call shared by all the blocks (their parameters
-        graph inputs: one graph per scale), the encoder and the parts of the decoder between the transformers as regions of their own; static shapes (the
+        graph inputs: one graph per scale) and the parts of the decoder between the transformers as regions of their own (the encoder stays eager: its
+        message passing is a sparse matrix product, once per structure); static shapes (the
         crops are padded). checkpoint: the blocks activation-checkpointed. Only calls with gradients run compiled (validation and sampling stay eager)."""
         from Pomelo.models.primitives import transformers
         stacks = self.decoder.transformers()
@@ -121,6 +122,5 @@ class Pomelo(nn.Module):
                 with torch.autocast(args[0].device.type if torch.is_tensor(args[0]) else "cuda", enabled=False):
                     return compiled(*args)
             setattr(owner, name, region)
-        wrap(self.encoder, "forward")
         for name in self.REGIONS:
             wrap(self.decoder, name)

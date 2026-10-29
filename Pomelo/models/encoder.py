@@ -6,6 +6,7 @@
               frag_0o = linear(mean over the atoms of atom_0o)
   conformers  the same from the fragments, message passing along the bonds between conformers (the peptide bonds)
 """
+import warnings
 from typing import NamedTuple
 
 import torch
@@ -31,6 +32,57 @@ class Conditions(NamedTuple):
     conf_geo: Geometry
 
 
+def csr(rows: torch.Tensor, cols: torch.Tensor, vals: torch.Tensor, n_rows: int, n_cols: int) -> torch.Tensor:
+    """a CSR matrix from entries sorted by row"""
+    counts = torch.bincount(rows, minlength=n_rows)
+    crow = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta")
+        return torch.sparse_csr_tensor(crow, cols, vals, (n_rows, n_cols))
+
+
+class Incidence(NamedTuple):
+    """the weighted incidence of the edges src -> dst (weights w [E, K]) of M rows: forward [M K, M] (row dst K + k, column src) and its transpose"""
+    forward: torch.Tensor
+    transpose: torch.Tensor
+
+
+@torch.compiler.disable
+def incidence(src: torch.Tensor, dst: torch.Tensor, w: torch.Tensor, m: int, dtype) -> Incidence:
+    """the CSR incidence matrices of the nonzero weights (an edge has ~2 of its K features; the padding none: ~1 / 9 of the E K entries), once per message
+    passing (a host synchronisation for their number: the encoder is eager)"""
+    k = w.shape[-1]
+    e, kk = torch.nonzero(w, as_tuple=True)
+    vals = w[e, kk].to(dtype)
+    rows = dst[e] * k + kk
+    cols = src[e]
+    by_row = rows.argsort()
+    fwd = csr(rows[by_row], cols[by_row], vals[by_row], m * k, m)
+    by_col = cols.argsort()
+    bwd = csr(cols[by_col], rows[by_col], vals[by_col], m, m * k)
+    return Incidence(fwd, bwd)
+
+
+class Aggregate(torch.autograd.Function):
+    """h [M, D] -> [M K, D]: the sum over the edges into every row of w_k h_src (one sparse matrix product; the gradient: the transpose)"""
+
+    @staticmethod
+    def forward(ctx, h, inc):
+        ctx.inc = inc
+        return torch.sparse.mm(inc.forward, h)
+
+    @staticmethod
+    def backward(ctx, g):
+        return torch.sparse.mm(ctx.inc.transpose, g.contiguous()), None
+
+
+@torch.compiler.disable
+def aggregate(h: torch.Tensor, inc: Incidence) -> torch.Tensor:
+    """[M, K D] (eager: torch.compile has no sparse kernels; no [E, K, D] tensor)"""
+    m, d = h.shape
+    return Aggregate.apply(h, inc).view(m, -1)
+
+
 class MessagePassing(nn.Module):
     """rounds of h_i += in_graph_i * down(silu(u) * g), (u, g) = up(norm(sum over the edges j -> i of sum_k e_k W_k h_j)): one linear map per edge feature
     (R-GCN) on the edge lists of the structures; down starts at 0"""
@@ -51,9 +103,13 @@ class MessagePassing(nn.Module):
         s, t = (src + off).reshape(-1), (dst + off).reshape(-1)
         w = (edge_feat * edge_mask[..., None]).reshape(-1, self.n_edge)
         h = h.reshape(b * n, d)
+        inc = incidence(s, t, w, b * n, h.dtype)
         in_graph = (torch.zeros(b * n, device=h.device).index_add(0, t, edge_mask.reshape(-1).float()) > 0).to(h.dtype)[:, None]
         for r in self.rounds:
-            msg = torch.zeros_like(h).index_add(0, t, (r["edge"](h)[s].unflatten(-1, (self.n_edge, d)) * w[..., None]).sum(1))
+            # sum over the edges j -> i of sum_k w_k W_k h_j = sum_k W_k (sum over the edges of w_k h_j): the edges aggregated first, one matrix product after
+            agg = aggregate(h, inc)
+            weight = r["edge"].weight.view(self.n_edge, d, d).transpose(0, 1).reshape(d, self.n_edge * d)
+            msg = F.linear(agg, weight)
             u, g = r["up"](r["norm"](msg)).chunk(2, -1)
             h = h + in_graph * r["down"](F.silu(u) * g)
         return h.reshape(b, n, d)

@@ -19,7 +19,6 @@ init_from: null                   # start from the weights of this checkpoint
 ckpt_path: auto                   # resume this checkpoint (weights, optimiser, EMA, step); auto: the newest complete one of ${output_dir}/checkpoints; null: never
 compile: false                    # torch.compile every block, the encoder and the parts of the decoder between the transformers (Pomelo.prepare_training)
 checkpoint_blocks: false          # activation checkpointing of every block
-cuda_graphs: true                 # with compile, 16-mixed / bf16-mixed only: the compiled regions as CUDA graphs (off at precision 32, where the capture hung)
 keep_checkpoint_every: 5000       # also a checkpoint every this many steps, all kept (checkpoints/kept/; null: none)
 matmul_precision: auto            # float32 matmuls: auto = TF32 if the GPU supports it; highest = full float32
 progress_refresh: 20              # steps between updates of the progress bar
@@ -76,6 +75,7 @@ optim:                            # Muon for the weight matrices, AdamW for the 
     nesterov: true
     ns_steps: 5
     update_scale: 0.2             # RMS of a Muon update / lr (0.2 ~ AdamW: the same lr and weight decay serve both)
+    graph: true                   # the whole update as one CUDA graph (13 instead of 36 ms per step)
   lr: 3.0e-4
   betas: [0.9, 0.95]
   eps: 1.0e-8

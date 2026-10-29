@@ -508,7 +508,8 @@ FUSED_DQ = True
 ORDERED_ROWS = 1024         # more rows: the tiles in the order uniform first, two loops (_tile_order); fewer (the tokens): one loop, the uniform tiles by a branch
 CONFIG_OVERRIDE = {}        # {kernel: (BLOCK_M, BLOCK_N, warps, stages)}: the sweeps (scripts/diagnose)
 MAXNREG = {}                # {"fwd" / "bwd": registers per thread}: a cap (3 programs of 4 warps per SM instead of 2; default: 168 for the 64-wide half-precision
-                            # forward of more than 1024 rows, 1.96 -> 1.78 ms at the atoms)
+                            # forward of more than 1024 rows, 1.96 -> 1.78 ms at the atoms; the fused half-precision backward of more than 1024 rows: 255, at the
+                            # atoms of a 48 x 1 step 7.51 -> 7.08 ms)
 
 
 def _mode(dtype: torch.dtype) -> int:
@@ -610,7 +611,8 @@ def _attention_bwd(do: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.
     args = (q, k, v, *common, tiles, do, lse, delta, dk, dvv, gw, gcw, dq32, scale * LOG2E, scale, H, N, sp, gs,
             *q.stride()[:3], *k.stride()[:3], *v.stride()[:3], *do.stride()[:3], *dk.stride()[:3], *dvv.stride()[:3])
     grads = dict(GRAD_W=grad_w and pos is not None, GRAD_CW=grad_cw and ids is not None, FUSED_DQ=fused, ORDERED=ordered)
-    extra = {"maxnreg": MAXNREG["bwd"]} if MAXNREG.get("bwd") else {}
+    cap = MAXNREG.get("bwd", 255 if half and fused and N > 1024 and "fused" not in CONFIG_OVERRIDE else None)
+    extra = {"maxnreg": cap} if cap else {}
     _bwd_dkdv[(triton.cdiv(N, bn), B * H)](*args, **grads, num_warps=warps, num_stages=stages, **flags, **extra)
     if fused:
         return dq32.to(q.dtype), dk, dvv, gw, gcw

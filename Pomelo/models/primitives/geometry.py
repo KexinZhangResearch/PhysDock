@@ -52,6 +52,14 @@ def signed_volume(x: torch.Tensor, nbr3: torch.Tensor, has3: torch.Tensor, eps: 
 SQUARINGS = 40              # repeated squarings of the quaternion matrix: an eigenvalue gap of a relative 1e-10 still converges
 
 
+def quaternion_rotation(h: torch.Tensor) -> torch.Tensor:
+    """the rotations of _quaternion_rotation: one Triton kernel for float32 CUDA tensors (Pomelo.models.kernels.quaternion), else torch"""
+    if h.is_cuda and h.dtype == torch.float32:
+        from Pomelo.models.kernels.quaternion import quaternion_rotation as kernel
+        return kernel(h)
+    return _quaternion_rotation(h)
+
+
 def _quaternion_rotation(h: torch.Tensor) -> torch.Tensor:
     """h [..., 3, 3] = sum y x^T -> the proper rotation R minimising sum |R y - x|^2: Horn's quaternion, the eigenvector of the largest eigenvalue of a symmetric
     4 x 4 matrix found by repeated squaring (no cuSOLVER: it runs inside a CUDA graph); the identity for h = 0"""
@@ -84,9 +92,9 @@ def kabsch(x: torch.Tensor, y: torch.Tensor, group: torch.Tensor, mask: torch.Te
     m = mask.to(x.dtype)[..., None]
     yc = (y - gather(scatter_sum(y, group, n, mask) / cnt, group)) * m
     xc = (x - gather(scatter_sum(x, group, n, mask) / cnt, group)) * m
-    return _quaternion_rotation(scatter_sum(yc[..., :, None] * xc[..., None, :], group, n)), yc, xc
+    return quaternion_rotation(scatter_sum(yc[..., :, None] * xc[..., None, :], group, n)), yc, xc
 
 
 def rotate(r: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """r [S, N, 3, 3] (the rotation of every row), v [B, N, 3] -> [S, N, 3]"""
-    return (r @ v[..., None])[..., 0]
+    return (r * v[..., None, :]).sum(-1)

@@ -48,12 +48,15 @@ def apply_rope(x: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
 
 
 def relation_codes(ids: torch.Tensor, mask: torch.Tensor, dim: int) -> torch.Tensor:
-    """ids [B, N] (numbered 0 .. < N), mask [B, N] -> [B, N, dim]: per structure a random code per id, orthonormal for the first dim ids (the SDPA backend's
-    [same id] = the dot product of the codes: exact up to dim ids), random unit vectors after; 0 at the padding"""
+    """ids [B, N] (numbered 0 .. < N), mask [B, N] -> [B, N, dim]: per structure a random code per id, orthonormal for the first dim ids (the rows of a
+    randomly permuted identity with random signs: the SDPA backend's [same id] = the dot product of the codes, exact up to dim ids; no QR), random unit vectors
+    after; 0 at the padding"""
     b, n = ids.shape
     k = max(n, dim)
-    q = torch.linalg.qr(torch.randn(b, dim, dim, dtype=torch.float32, device=ids.device))[0]
-    table = torch.cat([q, F.normalize(torch.randn(b, k - dim, dim, device=ids.device), dim=-1)], 1)
+    perm = torch.rand(b, dim, device=ids.device).argsort(-1)
+    sign = torch.where(torch.rand(b, dim, 1, device=ids.device) < 0.5, -1.0, 1.0)
+    basis = F.one_hot(perm, dim).float() * sign
+    table = torch.cat([basis, F.normalize(torch.randn(b, k - dim, dim, device=ids.device), dim=-1)], 1)
     return torch.gather(table, 1, ids.clamp(0, k - 1)[..., None].expand(b, n, dim)) * mask[..., None]
 
 
