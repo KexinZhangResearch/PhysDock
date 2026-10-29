@@ -252,14 +252,17 @@ def main() -> None:
         for name in sorted(dev, key=lambda k: -dev[k])[:18]:
             print(
                 f"   {dev[name] / 3e3:8.2f}  n={cnt[name] / 3:<6.0f} {name[:68]}", flush=True)
-        dump = os.environ.get("POMELO_PROFILE_DUMP")          # every kernel, for the diff of two trees
+        # every kernel, for the diff of two trees
+        dump = os.environ.get("POMELO_PROFILE_DUMP")
         if dump:
             with open(dump, "w") as f:
                 for name in sorted(dev, key=lambda k: -dev[k]):
-                    f.write(f"{dev[name] / 3e3:9.3f} {cnt[name] / 3:8.1f} {name}\n")
+                    f.write(
+                        f"{dev[name] / 3e3:9.3f} {cnt[name] / 3:8.1f} {name}\n")
             print(f"[step] every kernel written to {dump}", flush=True)
         poi = [k for k in dev if "triton_" in k]
-        print(f"[step] --- the {min(16, len(poi))} largest triton kernels, ms per step")
+        print(
+            f"[step] --- the {min(16, len(poi))} largest triton kernels, ms per step")
         for name in sorted(poi, key=lambda k: -dev[k])[:16]:
             print(
                 f"   {dev[name] / 3e3:8.2f}  n={cnt[name] / 3:<6.0f} {name[:76]}", flush=True)

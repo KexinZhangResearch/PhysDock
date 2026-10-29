@@ -67,27 +67,33 @@ def instrument(model) -> None:
             continue
         key = f"{type(m).__name__}:{label(name)}"
         original = m.forward
-        m.forward = (lambda orig, k: lambda *a, **kw: timed(k, orig, *a, **kw))(original, key)
+        m.forward = (lambda orig, k: lambda *a, **
+                     kw: timed(k, orig, *a, **kw))(original, key)
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("overrides", nargs="*", default=[])
     p.add_argument("--steps", type=int, default=4)
-    p.add_argument("--kernels", type=int, default=0, help="also that many top CUDA kernels by name (is the float32 of the regions a tensor-core product?)")
+    p.add_argument("--kernels", type=int, default=0,
+                   help="also that many top CUDA kernels by name (is the float32 of the regions a tensor-core product?)")
     a, unknown = p.parse_known_args()
-    overrides = ["model=base", "model.backend=triton", "logger=null", *a.overrides, *unknown]
+    overrides = ["model=base", "model.backend=triton",
+                 "logger=null", *a.overrides, *unknown]
     with initialize_config_dir(config_dir=str(ROOT / "Pomelo/configs"), version_base="1.3"):
         cfg = compose(config_name="train", overrides=overrides)
     set_matmul_precision(cfg.matmul_precision)
     n_struct = int(cfg.data.batch_size)
-    print(f"[mod] {n_struct} structures x 1 sample, precision={cfg.trainer.precision}, eager", flush=True)
-    dm = PomeloDataModule(features=to_dict(cfg.features), val_features=to_dict(cfg.val_features), **to_dict(cfg.data))
+    print(
+        f"[mod] {n_struct} structures x 1 sample, precision={cfg.trainer.precision}, eager", flush=True)
+    dm = PomeloDataModule(features=to_dict(cfg.features), val_features=to_dict(
+        cfg.val_features), **to_dict(cfg.data))
     dm.setup("fit")
     it = iter(dm.train_dataloader())
     for _ in range(40):
         next(it)
-    batch = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in next(it).items()}
+    batch = {k: (v.cuda() if torch.is_tensor(v) else v)
+             for k, v in next(it).items()}
     module = PomeloLitModule(model=to_dict(cfg.model), loss=to_dict(cfg.loss), optim=to_dict(cfg.optim), init_from=None,
                              val=to_dict(cfg.val)).cuda()
     half = cfg.trainer.precision in ("16-mixed", "bf16-mixed")
@@ -115,8 +121,10 @@ def main() -> None:
     end.record()
     torch.cuda.synchronize()
     wall = start.elapsed_time(end) / a.steps
-    total = sum(s.elapsed_time(e) for spans in SPANS.values() for s, e in spans) / a.steps
-    print(f"[mod] one forward + backward: {total:.1f} ms of GPU in the primitives (wall {wall:.1f} ms per step, eager)\n", flush=True)
+    total = sum(s.elapsed_time(e) for spans in SPANS.values()
+                for s, e in spans) / a.steps
+    print(
+        f"[mod] one forward + backward: {total:.1f} ms of GPU in the primitives (wall {wall:.1f} ms per step, eager)\n", flush=True)
     rows = []
     for k, spans in SPANS.items():
         t = sum(s.elapsed_time(e) for s, e in spans) / a.steps
@@ -164,7 +172,8 @@ def main() -> None:
                 cnt[e.name] += 1
         print("[mod] --- the kernels by name, ms per forward + backward (the profiler inflates the totals)")
         for name in sorted(dev, key=lambda k: -dev[k])[:a.kernels]:
-            print(f"{dev[name] / 1e3:8.2f}  n={cnt[name]:<5} {name[:70]}", flush=True)
+            print(
+                f"{dev[name] / 1e3:8.2f}  n={cnt[name]:<5} {name[:70]}", flush=True)
 
 
 if __name__ == "__main__":
