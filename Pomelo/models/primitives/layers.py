@@ -207,6 +207,9 @@ class EquivariantTransition(nn.Module):
     """SwiGLU of the stream: 0e: silu(u) * g; the other kinds: u * silu(g), the gates g from 0e (the kind is kept); then linear_down. linear_up: one projection
     per kind, its 0e output u | g_0e | g_0o | g_1o | g_1e. The hidden layer in float32, the down projection overflow-safe (scaled_linear).
 
+    The 0e output is split first and every column range promoted on its own: f32 of the whole [..., 2 h0e + h0o + h1o + h1e] would copy it once to float32 and
+    the four kinds of the hidden layer to float32 as well (a third more time than the same arithmetic on the slices, which the compiler fuses into one pass).
+
     Args:
         mult: the channels of the stream (all four kinds)
         expansion: the hidden width of every kind / its channels (rounded to multiples of HIDDEN_ALIGN)
@@ -223,9 +226,9 @@ class EquivariantTransition(nn.Module):
 
     def forward(self, x0e, x0o, x1o, x1e):
         u0e, u0o, u1o, u1e = self.linear_up(x0e, x0o, x1o, x1e)
-        u0e, g0e, g0o, g1o, g1e = f32(u0e).split([self.h0e, self.h0e, self.h0o, self.h1o, self.h1e], -1)
-        h0e = gate(F.silu(u0e), g0e)
-        h0o = gate(f32(u0o), F.silu(g0o))
-        h1o = gate(f32(u1o), F.silu(g1o))
-        h1e = gate(f32(u1e), F.silu(g1e))
+        u0e, g0e, g0o, g1o, g1e = u0e.split([self.h0e, self.h0e, self.h0o, self.h1o, self.h1e], -1)
+        h0e = gate(F.silu(f32(u0e)), g0e)
+        h0o = gate(f32(u0o), F.silu(f32(g0o)))
+        h1o = gate(f32(u1o), F.silu(f32(g1o)))
+        h1e = gate(f32(u1e), F.silu(f32(g1e)))
         return self.linear_down(h0e, h0o, h1o, h1e)

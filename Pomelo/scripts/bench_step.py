@@ -56,7 +56,8 @@ def main() -> None:
         import torch._inductor.config as inductor_config
         inductor_config.triton.cudagraphs = True
         print("[step] CUDA graphs of the compiled regions", flush=True)
-    if a.attn_cfg:                                              # a launch configuration per n, for the A/B of the sweeps (no code change)
+    # a launch configuration per n, for the A/B of the sweeps (no code change)
+    if a.attn_cfg:
         import json
         from Pomelo.models.kernels import attention as att_mod
         spec = {int(n): {k: tuple(v) for k, v in d.items()}
@@ -86,10 +87,12 @@ def main() -> None:
     dm.setup("fit")
     it = iter(dm.train_dataloader())
     first = next(it)
-    for _ in range(40):                                         # the workers start and fill their queues (up to prefetch_factor batches each)
+    # the workers start and fill their queues (up to prefetch_factor batches each)
+    for _ in range(40):
         next(it)
     times = []
-    for _ in range(60):                                         # the steady rate: the queue is drained, the workers are the limit
+    # the steady rate: the queue is drained, the workers are the limit
+    for _ in range(60):
         t = time.perf_counter()
         next(it)
         times.append((time.perf_counter() - t) * 1e3)
@@ -123,12 +126,15 @@ def main() -> None:
         opt = torch.optim.AdamW([p for p in module.model.parameters(
         ) if p.requires_grad], lr=o.lr, betas=tuple(o.betas), eps=o.eps)
     decay = float(cfg.ema.decay)
-    ema = {k: v.detach().clone().float() for k, v in module.state_dict().items() if v.dtype.is_floating_point}
+    ema = {k: v.detach().clone().float()
+           for k, v in module.state_dict().items() if v.dtype.is_floating_point}
 
     def ema_pass() -> None:                                     # Pomelo.training.EMA.on_train_batch_end, per step
         with torch.no_grad():
-            pairs = [(ema[k], w) for k, w in module.state_dict().items() if w.dtype.is_floating_point]
-            torch._foreach_lerp_([e for e, _ in pairs], [w for _, w in pairs], 1 - decay)
+            pairs = [(ema[k], w) for k, w in module.state_dict(
+            ).items() if w.dtype.is_floating_point]
+            torch._foreach_lerp_([e for e, _ in pairs], [
+                                 w for _, w in pairs], 1 - decay)
 
     def step() -> None:
         with torch.autocast("cuda", dtype=dtype, enabled=half):
@@ -151,7 +157,8 @@ def main() -> None:
             opt.zero_grad(set_to_none=True)
             ema_pass()
 
-    calls, recording = {}, [False]                         # --attn: (start, end) events around every attention call, per shape
+    # --attn: (start, end) events around every attention call, per shape
+    calls, recording = {}, [False]
     if a.attn:
         import Pomelo.models.kernels as kernels
         original = kernels.pomelo_attention
@@ -190,7 +197,8 @@ def main() -> None:
     wall0 = time.perf_counter()
     torch.cuda.synchronize()
     recording[0] = False
-    if a.attn and not compile_:                                 # the encoder is eager in both paths: its own time, once per step
+    # the encoder is eager in both paths: its own time, once per step
+    if a.attn and not compile_:
         for _ in range(2):
             module.model.encode(batch)
         torch.cuda.synchronize()
@@ -198,13 +206,16 @@ def main() -> None:
         for _ in range(3):
             module.model.encode(batch)
         torch.cuda.synchronize()
-        print(f"[step] encoder {(time.perf_counter() - t) * 1e3 / 3:.1f} ms per step", flush=True)
+        print(
+            f"[step] encoder {(time.perf_counter() - t) * 1e3 / 3:.1f} ms per step", flush=True)
     if a.attn:
-        per_step = {shape: sum(s.elapsed_time(e) for s, e in pairs) / len(ev) for shape, pairs in calls.items()}
+        per_step = {shape: sum(s.elapsed_time(e) for s, e in pairs) / len(ev)
+                    for shape, pairs in calls.items()}
         for shape, ms in sorted(per_step.items(), key=lambda kv: -kv[1]):
             print(f"[step] attention {shape}: {len(calls[shape]) / len(ev):.0f} calls x {ms / (len(calls[shape]) / len(ev)):.2f} ms"
                   f" = {ms:.1f} ms per step", flush=True)
-        print(f"[step] attention {sum(per_step.values()):.1f} ms per step", flush=True)
+        print(
+            f"[step] attention {sum(per_step.values()):.1f} ms per step", flush=True)
     fwd = statistics.median([e[0].elapsed_time(e[1]) for e in ev])
     bwd = statistics.median([e[1].elapsed_time(e[2]) for e in ev])
     upd = statistics.median([e[2].elapsed_time(e[3]) for e in ev])
@@ -241,18 +252,31 @@ def main() -> None:
         for name in sorted(dev, key=lambda k: -dev[k])[:18]:
             print(
                 f"   {dev[name] / 3e3:8.2f}  n={cnt[name] / 3:<6.0f} {name[:68]}", flush=True)
+        dump = os.environ.get("POMELO_PROFILE_DUMP")          # every kernel, for the diff of two trees
+        if dump:
+            with open(dump, "w") as f:
+                for name in sorted(dev, key=lambda k: -dev[k]):
+                    f.write(f"{dev[name] / 3e3:9.3f} {cnt[name] / 3:8.1f} {name}\n")
+            print(f"[step] every kernel written to {dump}", flush=True)
+        poi = [k for k in dev if "triton_" in k]
+        print(f"[step] --- the {min(16, len(poi))} largest triton kernels, ms per step")
+        for name in sorted(poi, key=lambda k: -dev[k])[:16]:
+            print(
+                f"   {dev[name] / 3e3:8.2f}  n={cnt[name] / 3:<6.0f} {name[:76]}", flush=True)
 
         def group(name: str) -> str:
             """the family of a kernel, to see where the GPU time goes beyond the top few"""
             n = name
             for label, pats in (("attention", ("_bwd_dkdv", "_bwd_delta", "_bwd_dq", "_fwd", "attention")),
-                                ("gemm", ("gemm", "xmma", "cutlass", "splitk", "mm_aux", "cublas")),
+                                ("gemm", ("gemm", "xmma", "cutlass",
+                                 "splitk", "mm_aux", "cublas")),
                                 ("pack/unpack", ("_pack", "_unpack")),
                                 ("sparse", ("sparse", "spmm", "csr", "csc", "coo")),
                                 ("loss", ("lddt", "smooth", "x_mse")),
                                 ("optimiser", ("adam", "muon", "foreach", "grad_norm")),
                                 ("fused pointwise", ("triton_poi", "triton_red")),
-                                ("elementwise", ("elementwise", "unary", "binary", "functor")),
+                                ("elementwise", ("elementwise",
+                                 "unary", "binary", "functor")),
                                 ("reduce", ("reduce", "argmax")),
                                 ("copy/layout", ("copy", "cat", "gather", "scatter", "index", "memcpy", "transpose"))):
                 if any(p in n.lower() for p in pats):
