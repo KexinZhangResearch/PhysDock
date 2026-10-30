@@ -18,14 +18,18 @@ class PomeloDataset(_PomeloDataset):
     def __init__(self, entries, ccd, config: FeatureConfig = None, training: bool = False, sample_weights=None, on_error: str = "raise",
                  max_retries: int = 10) -> None:
         if on_error not in ("raise", "skip", "resample"):
-            raise ValueError(f"on_error must be 'raise', 'skip' or 'resample', got {on_error!r}")
-        self.entries = [e if isinstance(e, SystemEntry) else SystemEntry(str(e)) for e in entries]
+            raise ValueError(
+                f"on_error must be 'raise', 'skip' or 'resample', got {on_error!r}")
+        self.entries = [e if isinstance(
+            e, SystemEntry) else SystemEntry(str(e)) for e in entries]
         if sample_weights is not None and len(sample_weights) != len(self.entries):
-            raise ValueError(f"{len(sample_weights)} sample weights for {len(self.entries)} entries")
+            raise ValueError(
+                f"{len(sample_weights)} sample weights for {len(self.entries)} entries")
         self.ccd = ccd if isinstance(ccd, CCDLibrary) else CCDLibrary(ccd)
         self.featurizer = Featurizer(self.ccd, config, training)
         self.config = self.featurizer.config
         self.training = training
-        self.sample_weights = None if sample_weights is None else torch.as_tensor(sample_weights, dtype=torch.double)
+        self.sample_weights = None if sample_weights is None else torch.as_tensor(
+            sample_weights, dtype=torch.double)
         self.on_error = on_error
         self.max_retries = max_retries

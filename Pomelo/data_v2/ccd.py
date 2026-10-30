@@ -27,9 +27,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 REF_DIM = 167
 N_ELEMENT = 128
 N_DEGREE = 9
-UNKNOWN_ELEMENT = 0                                     # (the placeholder of _chem_comp_atom.type_symbol X / UNK / the XD1 of ASX: four CCD entries, an all-zero element one-hot)
-MAX_DEGREE = 15                                        # (the stored degree is the perceived one, up to 10 at a metal centre; the feature clips it into the last of the N_DEGREE slots)
-N_HYBRIDIZATION = 7                                     # rdkit S .. SP3D2 (2 .. 8 of Chem.HybridizationType; 0 unspecified and 9 other: no slot)
+# (the placeholder of _chem_comp_atom.type_symbol X / UNK / the XD1 of ASX: four CCD entries, an all-zero element one-hot)
+UNKNOWN_ELEMENT = 0
+# (the stored degree is the perceived one, up to 10 at a metal centre; the feature clips it into the last of the N_DEGREE slots)
+MAX_DEGREE = 15
+# rdkit S .. SP3D2 (2 .. 8 of Chem.HybridizationType; 0 unspecified and 9 other: no slot)
+N_HYBRIDIZATION = 7
 N_VALENCE = 9
 N_CHIRALITY = 3
 RING_SIZES = range(3, 9)
@@ -38,26 +41,35 @@ RING_SIZES = range(3, 9)
 OFF_ELEMENT, OFF_AROMATIC, OFF_DEGREE, OFF_HYBRIDIZATION = 4, 132, 133, 142
 OFF_VALENCE, OFF_CHIRALITY, OFF_RING = 149, 158, 161
 
-STATUS = ("REL", "OBS", "DEL")                          # _chem_comp.pdbx_release_status
-CHIRALITY = {"R": 0, "S": 1, "N": 2}                    # (the encoding of Pomelo.data.ccd: 0 R, 1 S, 2 N, the eye_3 slots)
+# _chem_comp.pdbx_release_status
+STATUS = ("REL", "OBS", "DEL")
+# (the encoding of Pomelo.data.ccd: 0 R, 1 S, 2 N, the eye_3 slots)
+CHIRALITY = {"R": 0, "S": 1, "N": 2}
 CHIRALITY_NAMES = ("R", "S", "N")
 BOND_STEREO = {"N": 0, "E": 1, "Z": 2}
 BOND_STEREO_NAMES = ("N", "E", "Z")
-CIP = (None, "R", "S", "r", "s")                     # (the encoding of ref.cip: the CIP label rdkit perceived from the 3D coordinates)
+# (the encoding of ref.cip: the CIP label rdkit perceived from the 3D coordinates)
+CIP = (None, "R", "S", "r", "s")
 # comp.flags
-HAS_REF, HAS_IDEAL, HAS_SMILES, SMILES_OK, GRAPH_OK, STEREO_OK, KEY_OK, SANITIZE_OK = (1 << i for i in range(8))
-REF_SWAPPED = 1 << 8                                    # (the reference coordinates were swapped by REF_SWAPS, which build_ccd.py applies to the stored positions)
+HAS_REF, HAS_IDEAL, HAS_SMILES, SMILES_OK, GRAPH_OK, STEREO_OK, KEY_OK, SANITIZE_OK = (
+    1 << i for i in range(8))
+# (the reference coordinates were swapped by REF_SWAPS, which build_ccd.py applies to the stored positions)
+REF_SWAPPED = 1 << 8
 # comp.check.flags
-CH_REF_MISSING, CH_SANITIZE_FALLBACK, CH_AROMATIC_MISMATCH, CH_NO_DESCRIPTOR, CH_SMILES_PARSED, CH_SMILES_STEREO = (1 << i for i in range(6))
+CH_REF_MISSING, CH_SANITIZE_FALLBACK, CH_AROMATIC_MISMATCH, CH_NO_DESCRIPTOR, CH_SMILES_PARSED, CH_SMILES_STEREO = (
+    1 << i for i in range(6))
 # atom.flags
 LEAVING, BACKBONE, N_TERMINAL, C_TERMINAL = (1 << i for i in range(4))
 # ref.flag
 POS_OK, POS_MODEL, AROMATIC_CCD = 1, 2, 4
-AROMATIC_CCD_SHIFT = 2                                  # (bit 2 of ref.flag: _chem_comp_atom.pdbx_aromatic_flag, which is not reliable; ref.arom is the perceived flag)
+# (bit 2 of ref.flag: _chem_comp_atom.pdbx_aromatic_flag, which is not reliable; ref.arom is the perceived flag)
+AROMATIC_CCD_SHIFT = 2
 # bond.flags
-B_AROMATIC, B_RING, B_CONJUGATED, B_METAL, B_ROTATABLE = (1 << i for i in range(5))
+B_AROMATIC, B_RING, B_CONJUGATED, B_METAL, B_ROTATABLE = (
+    1 << i for i in range(5))
 B_STEREO_SHIFT = 5                                      # 2 bits: 0 N, 1 E, 2 Z
-B_AROMATIC_CCD_SHIFT = 7                                # (_chem_comp_bond.pdbx_aromatic_flag, next to the perceived B_AROMATIC)
+# (_chem_comp_bond.pdbx_aromatic_flag, next to the perceived B_AROMATIC)
+B_AROMATIC_CCD_SHIFT = 7
 POLYMER_TYPES = ("PEPTIDE", "DNA", "RNA")
 # the CCD ideal coordinates of ARG put NH1 trans to CD; in the PDB entries (the training targets) they are cis, and Pomelo has always swapped the two
 REF_SWAPS = {"ARG": (("NH1", "NH2"),)}
@@ -68,7 +80,8 @@ def default_path() -> Path:
     for path in (_REPO_ROOT / "data" / "ccd_v2.pkl.gz", _REPO_ROOT / "params" / "ccd_v2.pkl.gz"):
         if path.is_file():
             return path
-    raise FileNotFoundError("ccd_v2.pkl.gz not found in <repo>/data or <repo>/params (scripts/data/build_ccd.py)")
+    raise FileNotFoundError(
+        "ccd_v2.pkl.gz not found in <repo>/data or <repo>/params (scripts/data/build_ccd.py)")
 
 
 def atom_name_chars(name: str) -> np.ndarray:
@@ -94,11 +107,15 @@ class Component:
         self.type = d["vocab"]["type"][int(c["type"][k])]
         self.formula = c["formula"][k]
         self.formula_weight = float(c["mw"][k])
-        self.one_letter = chr(int(c["one_letter"][k])) if c["one_letter"][k] else ""
+        self.one_letter = chr(
+            int(c["one_letter"][k])) if c["one_letter"][k] else ""
         self.charge = int(c["charge"][k])
-        self.status = STATUS[int(c["status"][k])] if int(c["status"][k]) < len(STATUS) else "?"
-        self.parent = d["ids"][int(c["parent"][k])] if c["parent"][k] >= 0 else None
-        self.replaced_by = d["ids"][int(c["replaced_by"][k])] if c["replaced_by"][k] >= 0 else None
+        self.status = STATUS[int(c["status"][k])] if int(
+            c["status"][k]) < len(STATUS) else "?"
+        self.parent = d["ids"][int(c["parent"][k])
+                               ] if c["parent"][k] >= 0 else None
+        self.replaced_by = d["ids"][int(
+            c["replaced_by"][k])] if c["replaced_by"][k] >= 0 else None
         self.smiles = c["smiles"][k]
         self.inchi_key = c["inchi_key"][k]
         self.flags = int(c["flags"][k])
@@ -112,7 +129,8 @@ class Component:
         self.pos_flag = np.array(r["flag"][h0:h1], dtype=np.int64)
         self.heavy = self.element > 1
         self.index_all = {n: i for i, n in enumerate(self.atom_names)}
-        self.index_all.update({n: i for i, n in enumerate(self.alt_names) if n not in self.index_all})
+        self.index_all.update({n: i for i, n in enumerate(
+            self.alt_names) if n not in self.index_all})
         self._symbols = None
 
     # ------------------------------------------------------------------ queries
@@ -121,7 +139,8 @@ class Component:
         """the element symbol of every atom ('X' for an unknown element)"""
         if self._symbols is None:
             from Pomelo.data.constants.periodic_table import PeriodicTable
-            self._symbols = tuple(PeriodicTable[z - 1] if 0 < z <= len(PeriodicTable) else "X" for z in self.element.tolist())
+            self._symbols = tuple(PeriodicTable[z - 1] if 0 < z <= len(
+                PeriodicTable) else "X" for z in self.element.tolist())
         return self._symbols
 
     @property
@@ -160,16 +179,27 @@ class CCDConformer:
         self._bond = d["bond"]
         self._frag = d["frag"]
         self._rs = d["rs"]
-        self._r = slice(int(self._comp["ref_off"][k]), int(self._comp["ref_off"][k + 1]))
-        self._b = slice(int(self._comp["bond_off"][k]), int(self._comp["bond_off"][k + 1]))
-        self._g = slice(int(self._comp["frag_off"][k]), int(self._comp["frag_off"][k + 1]))
+        self._r = slice(int(self._comp["ref_off"][k]), int(
+            self._comp["ref_off"][k + 1]))
+        self._b = slice(int(self._comp["bond_off"][k]), int(
+            self._comp["bond_off"][k + 1]))
+        self._g = slice(int(self._comp["frag_off"][k]), int(
+            self._comp["frag_off"][k + 1]))
         self.num_atoms = int(self._comp["n_atom"][k])
         self.n_fragments = int(self._comp["n_group"][k])
-        self.atoms = np.flatnonzero(component.heavy)                     # the index of every heavy atom in the CCD atom order
-        self.atom_names = tuple(component.atom_names[i] for i in self.atoms.tolist())
-        self.elements = np.array(self._ref["element"][self._r], dtype=np.int64) - 1     # (the 0-based element index of Pomelo.data.ccd)
-        self.charge = np.array(component.atom_charge[component.heavy], dtype=np.int64)   # (the formal charges live on the atom scale: the hydrogens have none)
-        self.stereo = np.array(component.stereo[component.heavy], dtype=np.int64)       # (the CCD chirality flag of the heavy atoms, as Pomelo.data.ccd's ref_chirality)
+        # the index of every heavy atom in the CCD atom order
+        self.atoms = np.flatnonzero(component.heavy)
+        self.atom_names = tuple(
+            component.atom_names[i] for i in self.atoms.tolist())
+        # (the 0-based element index of Pomelo.data.ccd)
+        self.elements = np.array(
+            self._ref["element"][self._r], dtype=np.int64) - 1
+        # (the formal charges live on the atom scale: the hydrogens have none)
+        self.charge = np.array(
+            component.atom_charge[component.heavy], dtype=np.int64)
+        # (the CCD chirality flag of the heavy atoms, as Pomelo.data.ccd's ref_chirality)
+        self.stereo = np.array(
+            component.stereo[component.heavy], dtype=np.int64)
         self._index = {name: i for i, name in enumerate(self.atom_names)}
         self._ref_feat = None
         self._bonds = None
@@ -211,10 +241,12 @@ class CCDConformer:
         out[:, OFF_AROMATIC] = r["arom"][s]
         out[row, OFF_DEGREE + np.minimum(r["degree"][s], N_DEGREE - 1)] = 1
         hyb = r["hyb"][s].astype(np.int64)
-        known = (hyb >= 2) & (hyb < 2 + N_HYBRIDIZATION)   # (0 unspecified and 1 S: no slot)
+        # (0 unspecified and 1 S: no slot)
+        known = (hyb >= 2) & (hyb < 2 + N_HYBRIDIZATION)
         # the old file stored `ref_hybridization` = rdkit hybridization - 1 and the feature indexed eye_7 with it, so the slot is one below the enum here too
         # (SP3D2 is the only value that would reach slot 7: clipped into 6, the last slot, as the degree is clipped)
-        out[row[known], OFF_HYBRIDIZATION + np.minimum(hyb[known] - 1, N_HYBRIDIZATION - 1)] = 1
+        out[row[known], OFF_HYBRIDIZATION +
+            np.minimum(hyb[known] - 1, N_HYBRIDIZATION - 1)] = 1
         # `nh` is the hydrogens of the atom, the explicit ones of the CCD included: it is the valence the old file lost whenever the entry listed its H as atoms
         out[row, OFF_VALENCE + np.minimum(r["nh"][s], N_VALENCE - 1)] = 1
         out[row, OFF_CHIRALITY + np.minimum(self.stereo, N_CHIRALITY - 1)] = 1
@@ -308,15 +340,18 @@ class CCDConformer:
     def rigid_groups(self, mask: np.ndarray = None) -> RigidGroups:
         """The groups and rigid sets for a set of present atoms [n] (None: all). The stored group of every atom for the whole component, and the cut bonds whose
         two atoms have heavy degree >= 2 in the mask (the only half of the rotatable-bond rule that depends on the mask)"""
-        present = np.ones(self.num_atoms, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
+        present = np.ones(self.num_atoms, dtype=bool) if mask is None else np.asarray(
+            mask, dtype=bool)
         i, j = self.bond_index.T
         eligible = (self.bond_flags & B_ROTATABLE).astype(bool)
         if present.all():
             group = np.array(self._ref["group"][self._r], dtype=np.int64)
-            cut = eligible & (self._ref["degree"][self._r] >= 2)[i] & (self._ref["degree"][self._r] >= 2)[j]
+            cut = eligible & (self._ref["degree"][self._r] >= 2)[
+                i] & (self._ref["degree"][self._r] >= 2)[j]
             return RigidGroups(group=group, rigid_sets=self.rigid_sets,          # (the stored partition, not the same graph walked again)
                                cut=[(int(a), int(b)) for a, b in zip(i[cut].tolist(), j[cut].tolist())])
-        cut = rotatable(eligible, i, j, degrees(self.num_atoms, i, j, present)) & present[i] & present[j]
+        cut = rotatable(eligible, i, j, degrees(
+            self.num_atoms, i, j, present)) & present[i] & present[j]
         both = present[i] & present[j]
         return rigid_groups(self.num_atoms, i[cut], j[cut], i[both], j[both], present)
 
@@ -350,9 +385,11 @@ class CCDLibrary:
             from Pomelo.utils.io import load_pkl
             self.data = load_pkl(self.path)
         if not isinstance(self.data, dict) or self.data.get("format") != "ccd_v2":
-            raise ValueError(f"{self.path or 'the source'}: not a ccd_v2 file (scripts/data/build_ccd.py)")
+            raise ValueError(
+                f"{self.path or 'the source'}: not a ccd_v2 file (scripts/data/build_ccd.py)")
         if int(self.data.get("version", 0)) < 3:
-            raise ValueError(f"{self.path or 'the source'}: ccd_v2 version {self.data.get('version')} has no fragment scale (rebuild it: scripts/data/build_ccd.py)")
+            raise ValueError(
+                f"{self.path or 'the source'}: ccd_v2 version {self.data.get('version')} has no fragment scale (rebuild it: scripts/data/build_ccd.py)")
         self.cache_size = cache_size
         self._components = OrderedDict()
         self._conformers = OrderedDict()
@@ -377,7 +414,8 @@ class CCDLibrary:
     def _k(self, ccd: str) -> int:
         k = self.data["index"].get(ccd)
         if k is None:
-            raise KeyError(f"component {ccd!r} is not in the CCD library {self.path or ''}")
+            raise KeyError(
+                f"component {ccd!r} is not in the CCD library {self.path or ''}")
         return k
 
     @staticmethod
@@ -407,7 +445,8 @@ class CCDLibrary:
 
     def rigid_groups(self, ccd: str, mask: np.ndarray = None) -> RigidGroups:
         """the rigid groups of a component for a set of present heavy atoms (None: all)"""
-        key = (ccd, None if mask is None else np.asarray(mask, dtype=bool).tobytes())
+        key = (ccd, None if mask is None else np.asarray(
+            mask, dtype=bool).tobytes())
         return self._cache(self._groups, key, lambda: self.conformer(ccd).rigid_groups(mask), self.cache_size)
 
     # ------------------------------------------------------------------ metadata, mmCIF parsing
@@ -452,7 +491,8 @@ class CCDLibrary:
                "token_bonds": conf.bonds, "bond_type": self._bond_matrix(conf, "order"), "bond_is_aromatic": self._bond_matrix(conf, B_AROMATIC),
                "bond_in_ring": self._bond_matrix(conf, B_RING), "bond_is_conjugated": self._bond_matrix(conf, B_CONJUGATED), "ref_mol": self.ref_mol(ccd)}
         for k in RING_SIZES:
-            out[f"ref_in_ring_of_{k}"] = ((np.array(r["ring"][s], dtype=np.int64) >> (k - 3)) & 1).astype(np.float32)
+            out[f"ref_in_ring_of_{k}"] = (
+                (np.array(r["ring"][s], dtype=np.int64) >> (k - 3)) & 1).astype(np.float32)
         return out
 
     @staticmethod
@@ -465,7 +505,8 @@ class CCDLibrary:
         if isinstance(bit, str):
             out[i, j] = out[j, i] = conf.bond_order
         else:
-            out[i, j] = out[j, i] = ((conf.bond_flags & bit) > 0).astype(np.int64)
+            out[i, j] = out[j, i] = (
+                (conf.bond_flags & bit) > 0).astype(np.int64)
         return out
 
     # ------------------------------------------------------------------ rdkit
@@ -501,5 +542,6 @@ class CCDLibrary:
 
     def ref_mol(self, ccd: str) -> Optional[Chem.Mol]:
         """a copy of the RDKit molecule of a component (the CCD heavy atoms in order) or None"""
-        mol = self._cache(self._mols, ccd, lambda: self._build_mol(ccd), self.cache_size)
+        mol = self._cache(
+            self._mols, ccd, lambda: self._build_mol(ccd), self.cache_size)
         return Chem.Mol(mol) if mol is not None else None

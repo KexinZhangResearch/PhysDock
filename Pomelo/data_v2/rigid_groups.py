@@ -15,7 +15,8 @@ only re-applies the degree test of a partial set of present atoms (`rotatable`):
 """
 import numpy as np
 
-HYB_SP = 2                                  # rdkit Chem.HybridizationType: UNSPECIFIED 0, S 1, SP 2, SP2 3, SP3 4, SP2D 5, SP3D 6, SP3D2 7, OTHER 8
+# rdkit Chem.HybridizationType: UNSPECIFIED 0, S 1, SP 2, SP2 3, SP3 4, SP2D 5, SP3D 6, SP3D2 7, OTHER 8
+HYB_SP = 2
 SINGLE = 1
 DOUBLE = 2
 TERMINAL = (7, 8, 16)                       # N, O, S
@@ -64,7 +65,8 @@ def eligible(elements: np.ndarray, i: np.ndarray, j: np.ndarray, order: np.ndarr
     zi, zj = elements[i], elements[j]
     terminal_i, terminal_j = np.isin(zi, TERMINAL), np.isin(zj, TERMINAL)
     carbonyl = _carbonyl_carbon(len(elements), elements, i, j, order)
-    amide = (zi == CARBON) & terminal_j & carbonyl[i] | (zj == CARBON) & terminal_i & carbonyl[j]
+    amide = (zi == CARBON) & terminal_j & carbonyl[i] | (
+        zj == CARBON) & terminal_i & carbonyl[j]
     return (order == SINGLE) & ~np.asarray(in_ring, dtype=bool) & ~amide & ~metals(elements)[i] & ~metals(elements)[j] & \
         (hyb[i] != HYB_SP) & (hyb[j] != HYB_SP)
 
@@ -86,8 +88,10 @@ def rotatable(eligible_mask: np.ndarray, i: np.ndarray, j: np.ndarray, degree: n
 def rigid_sets(group: np.ndarray, cut_i: np.ndarray, cut_j: np.ndarray, n_groups: int) -> list:
     """The atoms of the rigid set of every group from the group of every atom and the cut bonds: the atoms of the group and the far atom of every cut bond of the
     group, sorted (the same rigid sets as rigid_groups, without the graph walk; for the stored groups of the CCD)"""
-    extra_group = np.concatenate([group[cut_i], group[cut_j]]) if len(cut_i) else np.zeros(0, dtype=np.int64)
-    extra_atom = np.concatenate([cut_j, cut_i]) if len(cut_i) else np.zeros(0, dtype=np.int64)
+    extra_group = np.concatenate([group[cut_i], group[cut_j]]) if len(
+        cut_i) else np.zeros(0, dtype=np.int64)
+    extra_atom = np.concatenate([cut_j, cut_i]) if len(
+        cut_i) else np.zeros(0, dtype=np.int64)
     g = np.concatenate([group, extra_group])
     a = np.concatenate([np.arange(len(group), dtype=np.int64), extra_atom])
     order = np.lexsort((a, g))
@@ -112,7 +116,8 @@ def rigid_groups(n_atoms: int, cut_i: np.ndarray, cut_j: np.ndarray, bonds_i: np
             u = parent[u]
         return u
 
-    cut = np.zeros((n_atoms, n_atoms), dtype=bool) if n_atoms <= 64 else None      # (small: an n x n lookup beats a set of frozensets)
+    # (small: an n x n lookup beats a set of frozensets)
+    cut = np.zeros((n_atoms, n_atoms), dtype=bool) if n_atoms <= 64 else None
     if cut is not None:
         cut[cut_i, cut_j] = cut[cut_j, cut_i] = True
     else:
@@ -123,9 +128,11 @@ def rigid_groups(n_atoms: int, cut_i: np.ndarray, cut_j: np.ndarray, bonds_i: np
             if ra != rb:
                 parent[ra] = rb
     roots, group = {}, np.empty(n_atoms, dtype=np.int64)
-    present = np.ones(n_atoms, dtype=bool) if present is None else np.asarray(present, dtype=bool)
+    present = np.ones(n_atoms, dtype=bool) if present is None else np.asarray(
+        present, dtype=bool)
     for u in range(n_atoms):
-        group[u] = roots.setdefault(find(u) if present[u] else ("absent", u), len(roots))
+        group[u] = roots.setdefault(
+            find(u) if present[u] else ("absent", u), len(roots))
     return RigidGroups(group=group, rigid_sets=rigid_sets(group, cut_i, cut_j, len(roots)),
                        cut=[(int(a), int(b)) for a, b in zip(cut_i.tolist(), cut_j.tolist())])
 
@@ -134,8 +141,10 @@ def from_bonds(n_atoms: int, i: np.ndarray, j: np.ndarray, order: np.ndarray, in
                present: np.ndarray = None, eligible_mask: np.ndarray = None) -> RigidGroups:
     """The whole rule on one graph: the bonds [n_bonds] (i, j), their order (1 single, 2 double, 3 triple, 4 aromatic), in_ring, the hybridization of the atoms
     (rdkit Chem.HybridizationType), the atomic numbers, the present atoms [n_atoms] and, if the caller has them, the precomputed `eligible` flags"""
-    present = np.ones(n_atoms, dtype=bool) if present is None else np.asarray(present, dtype=bool)
-    eligible_mask = eligible(elements, i, j, order, in_ring, hyb) if eligible_mask is None else np.asarray(eligible_mask, dtype=bool)
+    present = np.ones(n_atoms, dtype=bool) if present is None else np.asarray(
+        present, dtype=bool)
+    eligible_mask = eligible(elements, i, j, order, in_ring,
+                             hyb) if eligible_mask is None else np.asarray(eligible_mask, dtype=bool)
     degree = degrees(n_atoms, i, j, present)
     cut = rotatable(eligible_mask, i, j, degree) & present[i] & present[j]
     return rigid_groups(n_atoms, i[cut], j[cut], i[present[i] & present[j]], j[present[i] & present[j]], present)
@@ -146,8 +155,10 @@ def from_mol(mol, mask: np.ndarray = None) -> RigidGroups:
     from rdkit import Chem
 
     n = mol.GetNumAtoms()
-    elements = np.array([a.GetAtomicNum() for a in mol.GetAtoms()], dtype=np.int64)
-    hyb = np.array([int(a.GetHybridization()) for a in mol.GetAtoms()], dtype=np.int64)
+    elements = np.array([a.GetAtomicNum()
+                        for a in mol.GetAtoms()], dtype=np.int64)
+    hyb = np.array([int(a.GetHybridization())
+                   for a in mol.GetAtoms()], dtype=np.int64)
     bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()]
     i = np.array([b[0] for b in bonds], dtype=np.int64)
     j = np.array([b[1] for b in bonds], dtype=np.int64)

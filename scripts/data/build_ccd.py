@@ -51,10 +51,12 @@ from Pomelo.data_v2 import ccd as V2  # noqa: E402
 from Pomelo.data_v2 import rigid_groups as RG  # noqa: E402
 
 RDLogger.DisableLog("rdApp.*")
-_DOC = None                                            # (the parsed CCD, inherited by the workers of a fork)
+# (the parsed CCD, inherited by the workers of a fork)
+_DOC = None
 _INCHI = True
 BOND_ORDER = {"SING": 1, "DOUB": 2, "TRIP": 3, "QUAD": 4, "AROM": 4, "DELO": 4}
-BOND_TYPE = {1: Chem.BondType.SINGLE, 2: Chem.BondType.DOUBLE, 3: Chem.BondType.TRIPLE, 4: Chem.BondType.AROMATIC}
+BOND_TYPE = {1: Chem.BondType.SINGLE, 2: Chem.BondType.DOUBLE,
+             3: Chem.BondType.TRIPLE, 4: Chem.BondType.AROMATIC}
 # the descriptor to compare the CCD geometry with: the canonical stereo SMILES of the producers that write one (OpenEye first: it writes coordination bonds and
 # the porphyrins in a form RDKit reads, CACTVS uses its own extensions, ACDLabs writes no stereo)
 DESCRIPTORS = (("SMILES_CANONICAL", "OpenEye OEToolkits"), ("SMILES_CANONICAL", "CACTVS"), ("SMILES_CANONICAL", "ACDLabs"),
@@ -112,9 +114,11 @@ def descriptor(table):
     a SMILES can be written without the stereo the coordinates fix (the ACDLabs one). The InChIKey is the one the geometry agrees with, so it picks the SMILES."""
     if not table:
         return None, ""
-    rows = list(zip(table.get("type", []), table.get("program", []), table.get("descriptor", [])))
+    rows = list(zip(table.get("type", []), table.get(
+        "program", []), table.get("descriptor", [])))
     inchi_key = next((d for t, p, d in rows if t == "InChIKey" and d), "")
-    candidates = [d for kind, program in DESCRIPTORS for t, p, d in rows if t == kind and p == program and d]
+    candidates = [d for kind, program in DESCRIPTORS for t,
+                  p, d in rows if t == kind and p == program and d]
     candidates += [d for t, p, d in rows if t and t.startswith("SMILES") and d]
     fallback = None
     for smiles in dict.fromkeys(candidates):
@@ -163,7 +167,8 @@ def build_mol(elements, charges, bonds, pos=None):
         atom.SetNoImplicit(True)
         rw.AddAtom(atom)
     for i, j, order in bonds:
-        rw.AddBond(int(i), int(j), BOND_TYPE.get(int(order), Chem.BondType.SINGLE))
+        rw.AddBond(int(i), int(j), BOND_TYPE.get(
+            int(order), Chem.BondType.SINGLE))
     mol = rw.GetMol()
     if pos is not None and len(pos) and np.isfinite(pos).all():
         conformer = Chem.Conformer(len(elements))
@@ -179,7 +184,8 @@ def sanitize(mol):
     if err == Chem.SanitizeFlags.SANITIZE_NONE:
         return err, False
     try:
-        Chem.SanitizeMol(mol, sanitizeOps=Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_KEKULIZE ^ Chem.SanitizeFlags.SANITIZE_SETAROMATICITY)
+        Chem.SanitizeMol(mol, sanitizeOps=Chem.SanitizeFlags.SANITIZE_ALL ^
+                         Chem.SanitizeFlags.SANITIZE_KEKULIZE ^ Chem.SanitizeFlags.SANITIZE_SETAROMATICITY)
     except Exception:  # noqa: BLE001
         Chem.FastFindRings(mol)
     return err, True
@@ -199,14 +205,19 @@ def build(block, limit_inchi=True):
     n = len(names)
     symbols = [s.strip().upper() for s in atoms["type_symbol"]]
     elements = np.array([atomic_number(s) for s in symbols], dtype=np.int64)
-    charges = np.array([int(num(x) or 0) for x in atoms.get("charge", [0] * n)], dtype=np.int64)
-    stereo = np.array([V2.CHIRALITY.get((x or "N").strip(), 2) for x in atoms.get("pdbx_stereo_config", ["N"] * n)], dtype=np.int64)
+    charges = np.array([int(num(x) or 0)
+                       for x in atoms.get("charge", [0] * n)], dtype=np.int64)
+    stereo = np.array([V2.CHIRALITY.get((x or "N").strip(), 2) for x in atoms.get(
+        "pdbx_stereo_config", ["N"] * n)], dtype=np.int64)
     flags = np.zeros(n, dtype=np.int64)
     for shift, key in enumerate(("pdbx_leaving_atom_flag", "pdbx_backbone_atom_flag", "pdbx_n_terminal_atom_flag", "pdbx_c_terminal_atom_flag")):
-        flags |= np.array([flag(atoms, key, i) == "Y" for i in range(n)], dtype=np.int64) << shift
-    aromatic = np.array([flag(atoms, "pdbx_aromatic_flag", i) == "Y" for i in range(n)], dtype=np.int64)
+        flags |= np.array(
+            [flag(atoms, key, i) == "Y" for i in range(n)], dtype=np.int64) << shift
+    aromatic = np.array([flag(atoms, "pdbx_aromatic_flag", i)
+                        == "Y" for i in range(n)], dtype=np.int64)
 
-    ideal = xyz(atoms, ("pdbx_model_Cartn_x_ideal", "pdbx_model_Cartn_y_ideal", "pdbx_model_Cartn_z_ideal"), n)
+    ideal = xyz(atoms, ("pdbx_model_Cartn_x_ideal",
+                "pdbx_model_Cartn_y_ideal", "pdbx_model_Cartn_z_ideal"), n)
     model = xyz(atoms, ("model_Cartn_x", "model_Cartn_y", "model_Cartn_z"), n)
     pos = np.full((n, 3), np.nan)
     pos_flag = np.zeros(n, dtype=np.int64)
@@ -216,8 +227,10 @@ def build(block, limit_inchi=True):
     pos[fallback], pos_flag[fallback] = model[fallback], V2.POS_OK | V2.POS_MODEL
     has_ideal = bool(ok.all()) and n > 0
     # the reference conformer is the heavy atoms: a component of hydrogens only (D8U is one deuterium) has no reference, whatever its coordinates are
-    heavy_ok = bool(np.isfinite(pos[elements != 1]).all()) and bool((elements != 1).any())
-    has_coor = bool(np.isfinite(pos).all()) and n > 0            # (every atom, hydrogens included: the molecule conformer needs the whole entry)
+    heavy_ok = bool(np.isfinite(pos[elements != 1]).all()) and bool(
+        (elements != 1).any())
+    # (every atom, hydrogens included: the molecule conformer needs the whole entry)
+    has_coor = bool(np.isfinite(pos).all()) and n > 0
     has_ref = heavy_ok
 
     # ---------------------------------------------------------------- bonds
@@ -235,10 +248,12 @@ def build(block, limit_inchi=True):
         barom.append(1 if (arom or "N").strip() == "Y" else 0)
         bster.append(V2.BOND_STEREO.get((st or "N").strip(), 0))
     bi, bj = np.array(bi, dtype=np.int64), np.array(bj, dtype=np.int64)
-    border, barom, bster = np.array(border, dtype=np.int64), np.array(barom, dtype=np.int64), np.array(bster, dtype=np.int64)
+    border, barom, bster = np.array(border, dtype=np.int64), np.array(
+        barom, dtype=np.int64), np.array(bster, dtype=np.int64)
 
     # ---------------------------------------------------------------- the molecule
-    mol = build_mol(elements, charges, list(zip(bi.tolist(), bj.tolist(), border.tolist())), pos if has_coor else None)
+    mol = build_mol(elements, charges, list(
+        zip(bi.tolist(), bj.tolist(), border.tolist())), pos if has_coor else None)
     err, needed_fallback = sanitize(mol)
     ok_sanitize = err == Chem.SanitizeFlags.SANITIZE_NONE
     has_stereo = has_ref and ok_sanitize
@@ -262,12 +277,15 @@ def build(block, limit_inchi=True):
     local[h_index] = np.arange(len(h_index))
     heavy_bond = heavy[bi] & heavy[bj]
     hbi, hbj = local[bi[heavy_bond]], local[bj[heavy_bond]]
-    h_order = np.where(border[heavy_bond] == 0, 1, border[heavy_bond]).astype(np.int64)
+    h_order = np.where(border[heavy_bond] == 0, 1,
+                       border[heavy_bond]).astype(np.int64)
     h_elements = elements[h_index]
-    h_hyb = np.array([int(mol.GetAtomWithIdx(int(i)).GetHybridization()) for i in h_index], dtype=np.int64)
+    h_hyb = np.array([int(mol.GetAtomWithIdx(int(i)).GetHybridization())
+                     for i in h_index], dtype=np.int64)
     present = np.ones(len(h_index), dtype=bool)
     degree = RG.degrees(len(h_index), hbi, hbj, present)
-    hydrogens = np.array([sum(1 for x in mol.GetAtomWithIdx(int(i)).GetNeighbors() if x.GetAtomicNum() == 1) for i in h_index], dtype=np.int64)
+    hydrogens = np.array([sum(1 for x in mol.GetAtomWithIdx(int(i)).GetNeighbors(
+    ) if x.GetAtomicNum() == 1) for i in h_index], dtype=np.int64)
     ring_bits = np.zeros(len(h_index), dtype=np.int64)
     for k, atom in enumerate(h_index.tolist()):
         for size in ring_sizes.get(atom, ()):
@@ -275,26 +293,33 @@ def build(block, limit_inchi=True):
                 ring_bits[k] |= 1 << (size - 3)
     cip_code = np.zeros(len(h_index), dtype=np.int64)
     for k, atom in enumerate(h_index.tolist()):
-        cip_code[k] = {"R": 1, "S": 2, "r": 3, "s": 4}.get(cip.get(atom), 0) if cip.get(atom) else 0
+        cip_code[k] = {"R": 1, "S": 2, "r": 3, "s": 4}.get(
+            cip.get(atom), 0) if cip.get(atom) else 0
 
     # the aromatic flags are the perceived ones: the CCD tables store a flag per atom and per bond, but a flag of N means only that the annotation pipeline did not set it
     # (05A: an entire nucleotide base with every flag N while its SMILES descriptor and its ideal coordinates are aromatic). Among the entries of the smoke test the
     # disagreement is always in this direction (the CCD never calls aromatic a ring the perception leaves Kekulé), 10% of the components. The CCD flags are kept as a
     # bit next to the resolved ones, so a run can filter on the conflict and the original value is never lost.
-    arom_atom = np.array([int(a.GetIsAromatic()) for a in mol.GetAtoms()], dtype=np.int64)
-    arom_bond = np.array([int(mol.GetBondWithIdx(b).GetIsAromatic()) for b in range(len(barom))], dtype=np.int64)
+    arom_atom = np.array([int(a.GetIsAromatic())
+                         for a in mol.GetAtoms()], dtype=np.int64)
+    arom_bond = np.array([int(mol.GetBondWithIdx(b).GetIsAromatic())
+                         for b in range(len(barom))], dtype=np.int64)
     n_arom_atom = int((arom_atom != aromatic).sum())
     n_arom_bond = int((arom_bond != barom).sum())
 
     # ---------------------------------------------------------------- the fragment scale
-    in_ring = np.array([mol.GetBondWithIdx(int(b)).IsInRing() for b in np.flatnonzero(heavy_bond)], dtype=bool)
-    conjugated = np.array([mol.GetBondWithIdx(int(b)).GetIsConjugated() for b in np.flatnonzero(heavy_bond)], dtype=bool)
+    in_ring = np.array([mol.GetBondWithIdx(int(b)).IsInRing()
+                       for b in np.flatnonzero(heavy_bond)], dtype=bool)
+    conjugated = np.array([mol.GetBondWithIdx(int(b)).GetIsConjugated()
+                          for b in np.flatnonzero(heavy_bond)], dtype=bool)
     eligible = RG.eligible(h_elements, hbi, hbj, h_order, in_ring, h_hyb)
     cut = RG.rotatable(eligible, hbi, hbj, degree)
-    groups = RG.rigid_groups(len(h_index), hbi[cut], hbj[cut], hbi, hbj, present)
+    groups = RG.rigid_groups(
+        len(h_index), hbi[cut], hbj[cut], hbi, hbj, present)
     bond_metal = RG.metals(h_elements)[hbi] | RG.metals(h_elements)[hbj]
     bond_flags = arom_bond[heavy_bond] | (barom[heavy_bond] << V2.B_AROMATIC_CCD_SHIFT) | (in_ring.astype(np.int64) << 1) | (conjugated.astype(np.int64) << 2) | \
-        (bond_metal.astype(np.int64) << 3) | (cut.astype(np.int64) << 4) | (bster[heavy_bond] << V2.B_STEREO_SHIFT)
+        (bond_metal.astype(np.int64) << 3) | (cut.astype(np.int64) << 4) | (
+            bster[heavy_bond] << V2.B_STEREO_SHIFT)
 
     # ---------------------------------------------------------------- the rigid sets as coordinates
     # the fragment scale is the part of the features a sample only rotates and shifts: the rigid set of every group (its atoms and the far atom of every cut bond of
@@ -311,13 +336,18 @@ def build(block, limit_inchi=True):
     ref_xyz = pos[h_index]
     rs_off = np.zeros(groups.n_groups + 1, dtype=np.int64)
     rs_off[1:] = np.cumsum([len(s) for s in groups.rigid_sets])
-    rs_atom = np.concatenate([np.asarray(s, dtype=np.int64) for s in groups.rigid_sets]) if groups.n_groups else np.zeros(0, dtype=np.int64)
-    frag_of_entry = np.repeat(np.arange(groups.n_groups, dtype=np.int64), np.diff(rs_off))
+    rs_atom = np.concatenate([np.asarray(s, dtype=np.int64) for s in groups.rigid_sets]
+                             ) if groups.n_groups else np.zeros(0, dtype=np.int64)
+    frag_of_entry = np.repeat(
+        np.arange(groups.n_groups, dtype=np.int64), np.diff(rs_off))
     rs_centre = np.zeros((groups.n_groups, 3), dtype=np.float64)
     for j, s in enumerate(groups.rigid_sets):
         rs_centre[j] = ref_xyz[s].mean(0)
-    rs_coor = ref_xyz[rs_atom] - rs_centre[frag_of_entry] if groups.n_groups else np.zeros((0, 3), dtype=np.float64)
-    frag_size = np.bincount(groups.group, minlength=groups.n_groups) if groups.n_groups else np.zeros(0, dtype=np.int64)
+    rs_coor = ref_xyz[rs_atom] - \
+        rs_centre[frag_of_entry] if groups.n_groups else np.zeros(
+            (0, 3), dtype=np.float64)
+    frag_size = np.bincount(
+        groups.group, minlength=groups.n_groups) if groups.n_groups else np.zeros(0, dtype=np.int64)
     member_sum = np.zeros((groups.n_groups, 3), dtype=np.float64)
     np.add.at(member_sum, groups.group, ref_xyz)
     frag_offset = member_sum / np.maximum(frag_size, 1)[:, None] - rs_centre
@@ -325,11 +355,14 @@ def build(block, limit_inchi=True):
     gi, gj = groups.group[hbi], groups.group[hbj]
     np.add.at(frag_n_cut, gi[gi != gj], 1)
     np.add.at(frag_n_cut, gj[gi != gj], 1)
-    frag = {"offset": frag_offset, "size": frag_size, "n_entry": np.diff(rs_off), "n_cut": frag_n_cut, "entry_off": rs_off}
-    rs = {"atom": rs_atom, "coor": rs_coor, "member": (groups.group[rs_atom] == frag_of_entry).astype(np.int64)}
+    frag = {"offset": frag_offset, "size": frag_size, "n_entry": np.diff(
+        rs_off), "n_cut": frag_n_cut, "entry_off": rs_off}
+    rs = {"atom": rs_atom, "coor": rs_coor, "member": (
+        groups.group[rs_atom] == frag_of_entry).astype(np.int64)}
 
     # ---------------------------------------------------------------- the checks
-    smiles, inchi_key = descriptor(block.get_mmcif_category("_pdbx_chem_comp_descriptor."))
+    smiles, inchi_key = descriptor(
+        block.get_mmcif_category("_pdbx_chem_comp_descriptor."))
     check_flags = 0
     if not has_ref:
         check_flags |= V2.CH_REF_MISSING
@@ -337,7 +370,8 @@ def build(block, limit_inchi=True):
         check_flags |= V2.CH_SANITIZE_FALLBACK
     if not smiles:
         check_flags |= V2.CH_NO_DESCRIPTOR
-    ccd_cip = multiset([V2.CHIRALITY_NAMES[s] for s in stereo[h_index].tolist() if s < 2])
+    ccd_cip = multiset([V2.CHIRALITY_NAMES[s]
+                       for s in stereo[h_index].tolist() if s < 2])
     rd_cip = multiset(cip.values())
     ccd_ez = multiset(["EZ"[s - 1] for s in bster[heavy_bond].tolist() if s])
     rd_ez = multiset(ez.values())
@@ -363,7 +397,8 @@ def build(block, limit_inchi=True):
         Chem.AssignStereochemistry(smol, cleanIt=True, force=True)
         s_cip, s_ez = perceived_stereo(smol)
         # every stereo the coordinates fix must be in the SMILES (the other way round is a label the SMILES leaves out: the ACDLabs ones write none)
-        smiles_stereo = not (rd_cip - multiset(s_cip.values())) and not (rd_ez - multiset(s_ez.values()))
+        smiles_stereo = not (rd_cip - multiset(s_cip.values())
+                             ) and not (rd_ez - multiset(s_ez.values()))
         if smiles_stereo:
             check_flags |= V2.CH_SMILES_STEREO
         if limit_inchi:
@@ -372,7 +407,8 @@ def build(block, limit_inchi=True):
                 key_ref = Chem.MolToInchiKey(mol)
             except Exception:  # noqa: BLE001
                 key_smi, key_ref = "", ""
-            graph_ok = bool(key_ref) and key_ref.split("-")[0] == key_smi.split("-")[0]
+            graph_ok = bool(key_ref) and key_ref.split(
+                "-")[0] == key_smi.split("-")[0]
             key_ok = bool(key_ref) and key_ref == key_smi
     # every stereo the CCD states must be the one the 3D coordinates show (the other way round is not an error: the CCD leaves out the chirality of a P or S centre and
     # the E/Z of the C=N of an amidine, RDKit perceives them anyway)
@@ -392,12 +428,15 @@ def build(block, limit_inchi=True):
     stereo_conflict = []
     stereo_unconfirmed = []
     for atom in h_index.tolist():
-        ccd_label = V2.CHIRALITY_NAMES[int(stereo[atom])] if stereo[atom] < 2 else None
+        ccd_label = V2.CHIRALITY_NAMES[int(
+            stereo[atom])] if stereo[atom] < 2 else None
         rd_label = cip.get(atom)
         if ccd_label and rd_label and ccd_label != rd_label:
-            stereo_conflict.append({"atom": names[atom], "element": symbols[atom], "ccd": ccd_label, "rd": rd_label})
+            stereo_conflict.append(
+                {"atom": names[atom], "element": symbols[atom], "ccd": ccd_label, "rd": rd_label})
         elif ccd_label and not rd_label:
-            stereo_unconfirmed.append({"atom": names[atom], "element": symbols[atom], "ccd": ccd_label})
+            stereo_unconfirmed.append(
+                {"atom": names[atom], "element": symbols[atom], "ccd": ccd_label})
     if stereo_conflict:
         issues["stereo_conflict"] = stereo_conflict
     if stereo_unconfirmed:
@@ -407,7 +446,8 @@ def build(block, limit_inchi=True):
         ccd_label = V2.BOND_STEREO_NAMES[int(bster[b])] if bster[b] else None
         rd_label = ez.get(b)
         if ccd_label and rd_label and ccd_label != rd_label:
-            ez_conflict.append({"bond": [names[bi[b]], names[bj[b]]], "ccd": ccd_label, "rd": rd_label})
+            ez_conflict.append(
+                {"bond": [names[bi[b]], names[bj[b]]], "ccd": ccd_label, "rd": rd_label})
     if ez_conflict:
         issues["ez_conflict"] = ez_conflict
     atom_diff = [{"atom": names[a], "element": symbols[a], "ccd": int(aromatic[a]), "rd": int(arom_atom[a])}
@@ -427,7 +467,8 @@ def build(block, limit_inchi=True):
     if bmissing:
         issues["bonds_to_missing_atoms"] = bmissing
     if limit_inchi and inchi_key and smol is not None and (key_ref != inchi_key or not key_ok):
-        issues["descriptor"] = {"ccd_inchi_key": inchi_key, "coordinates": key_ref, "smiles": key_smi, "smiles_text": smiles}
+        issues["descriptor"] = {"ccd_inchi_key": inchi_key,
+                                "coordinates": key_ref, "smiles": key_smi, "smiles_text": smiles}
     if not smiles:
         issues["no_descriptor"] = True
 
@@ -486,17 +527,28 @@ def _build_one(k: int):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("-i", "--input", default=str(ROOT / "data/raw/ccd_20261025/monomers/components.cif.gz"))
-    parser.add_argument("-o", "--output", default=str(ROOT / "data/ccd_v2.pkl.gz"))
-    parser.add_argument("-r", "--report", default=str(ROOT / "data/ccd_v2_report.json"))
-    parser.add_argument("--issues", default=str(ROOT / "data/ccd_v2_issues.json"), help="the per-component diagnosis (atom / bond names of every disagreement)")
-    parser.add_argument("--limit", type=int, default=0, help="only the first N components (a smoke test)")
-    parser.add_argument("--no-inchi", action="store_true", help="skip the InChIKey comparison (it is the slow part)")
-    parser.add_argument("--compare", default=None, help="an old ccd_id_meta_data.pkl.gz to diff the features against")
-    parser.add_argument("-j", "--workers", type=int, default=min(48, os.cpu_count() or 1), help="the processes of the build (1: in this one)")
-    parser.add_argument("--chunk", type=int, default=8, help="the components a worker takes at a time")
-    parser.add_argument("--maxtasks", type=int, default=4000, help="the components before a worker is replaced (RDKit leaks a little)")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-i", "--input", default=str(ROOT /
+                        "data/raw/ccd_20261025/monomers/components.cif.gz"))
+    parser.add_argument(
+        "-o", "--output", default=str(ROOT / "data/ccd_v2.pkl.gz"))
+    parser.add_argument(
+        "-r", "--report", default=str(ROOT / "data/ccd_v2_report.json"))
+    parser.add_argument("--issues", default=str(ROOT / "data/ccd_v2_issues.json"),
+                        help="the per-component diagnosis (atom / bond names of every disagreement)")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="only the first N components (a smoke test)")
+    parser.add_argument("--no-inchi", action="store_true",
+                        help="skip the InChIKey comparison (it is the slow part)")
+    parser.add_argument("--compare", default=None,
+                        help="an old ccd_id_meta_data.pkl.gz to diff the features against")
+    parser.add_argument("-j", "--workers", type=int, default=min(48, os.cpu_count()
+                        or 1), help="the processes of the build (1: in this one)")
+    parser.add_argument("--chunk", type=int, default=8,
+                        help="the components a worker takes at a time")
+    parser.add_argument("--maxtasks", type=int, default=4000,
+                        help="the components before a worker is replaced (RDKit leaks a little)")
     args = parser.parse_args(argv)
 
     start = time.time()
@@ -509,7 +561,8 @@ def main(argv=None):
         work.append(k)
         if args.limit and len(work) >= args.limit:
             break
-    print(f"[build] {len(work)} components of {len(doc)} blocks, {args.workers} worker(s)", flush=True)
+    print(
+        f"[build] {len(work)} components of {len(doc)} blocks, {args.workers} worker(s)", flush=True)
 
     global _DOC, _INCHI
     _DOC, _INCHI = doc, not args.no_inchi
@@ -536,12 +589,14 @@ def main(argv=None):
             for n, (k, cid, result, why) in enumerate(pool.imap(_build_one, work, chunksize=args.chunk), 1):
                 keep(k, cid, result, why)
                 if n % 2000 == 0:
-                    print(f"[build] {n}/{len(work)} components, {time.time() - start:.0f}s", flush=True)
+                    print(
+                        f"[build] {n}/{len(work)} components, {time.time() - start:.0f}s", flush=True)
     else:
         for n, k in enumerate(work, 1):
             keep(*_build_one(k))
             if n % 2000 == 0:
-                print(f"[build] {n}/{len(work)} components, {time.time() - start:.0f}s", flush=True)
+                print(
+                    f"[build] {n}/{len(work)} components, {time.time() - start:.0f}s", flush=True)
 
     # ---------------------------------------------------------------- the vocabulary
     # (encoded here, not in a worker: every process would number the names differently)
@@ -553,13 +608,15 @@ def main(argv=None):
         e["type"] = vtype.setdefault(e["type"], len(vtype))
 
     # ---------------------------------------------------------------- pack
-    offsets = {k: np.zeros(len(ids) + 1, dtype=np.int32) for k in ("atom", "ref", "bond", "frag")}
+    offsets = {k: np.zeros(len(ids) + 1, dtype=np.int32)
+               for k in ("atom", "ref", "bond", "frag")}
     for k, key in (("atom", "n_atom_all"), ("ref", "n_atom"), ("bond", "n_bond"), ("frag", "n_group")):
         offsets[k][1:] = np.cumsum([e[key] for e in entries])
     index = {cid: k for k, cid in enumerate(ids)}
 
     def cat(table, key, dtype, width=1):
-        arrays = [np.asarray(p[key], dtype=dtype).reshape(-1, width) if width > 1 else np.asarray(p[key], dtype=dtype) for p in parts[table]]
+        arrays = [np.asarray(p[key], dtype=dtype).reshape(-1, width) if width >
+                  1 else np.asarray(p[key], dtype=dtype) for p in parts[table]]
         if not arrays:
             return np.zeros((0, width) if width > 1 else 0, dtype=dtype)
         return np.concatenate(arrays, axis=0)
@@ -573,7 +630,8 @@ def main(argv=None):
             "flags": cat("bond", "flags", np.uint8)}
     frag = {"offset": cat("frag", "offset", np.float32, 3), "size": cat("frag", "size", np.uint8), "n_entry": cat("frag", "n_entry", np.uint8),
             "n_cut": cat("frag", "n_cut", np.uint8)}
-    rs = {"atom": cat("rs", "atom", np.uint16), "coor": cat("rs", "coor", np.float32, 3), "member": cat("rs", "member", np.uint8)}
+    rs = {"atom": cat("rs", "atom", np.uint16), "coor": cat(
+        "rs", "coor", np.float32, 3), "member": cat("rs", "member", np.uint8)}
     rs_off = np.zeros(len(ids) + 1, dtype=np.int64)
     rs_off[1:] = np.cumsum([len(p["atom"]) for p in parts["rs"]]) if ids else 0
     frag["entry_off"] = np.concatenate([np.asarray(p["entry_off"], dtype=np.int64)[:len(p["size"])] + rs_off[k] for k, p in enumerate(parts["frag"])]).astype(np.int32) \
@@ -624,14 +682,16 @@ def main(argv=None):
         return [ids[i] for i in np.flatnonzero(mask).tolist()]
 
     flags_c, check = comp["flags"], comp["check"]
-    has = lambda bits, bit: (np.asarray(bits) & bit) > 0
+    def has(bits, bit): return (np.asarray(bits) & bit) > 0
     stereo_mismatch = has(flags_c, V2.HAS_REF) & ~has(flags_c, V2.STEREO_OK)
     # the diagnosis by kind, and for the chirality the element that carries the conflict: a P or S centre the CCD leaves out is the usual one, a C or N is a lead
     detail = {cid: v for cid, v in issues.items() if v}
     by_kind, by_element = collections.Counter(), collections.Counter()
     for issue in detail.values():
-        by_kind.update(k for k in issue if k not in ("n_aromatic_atoms", "n_aromatic_bonds"))
-        by_element.update(row["element"] for row in issue.get("stereo_conflict", []))
+        by_kind.update(k for k in issue if k not in (
+            "n_aromatic_atoms", "n_aromatic_bonds"))
+        by_element.update(row["element"]
+                          for row in issue.get("stereo_conflict", []))
     with open(args.issues, "w") as f:
         json.dump(detail, f, indent=1, sort_keys=True)
     report = {
@@ -670,7 +730,8 @@ def main(argv=None):
         print(f"[check] {k:20s} {len(v)}")
     for k, v in report["issues"]["by_kind"].items():
         print(f"[issue] {k:24s} {v}")
-    print(f"[issue] stereo_conflict by element {report['issues']['stereo_conflict_elements']}")
+    print(
+        f"[issue] stereo_conflict by element {report['issues']['stereo_conflict_elements']}")
 
     if args.compare:
         compare_legacy(data, args.compare)
@@ -693,35 +754,43 @@ def compare_legacy(data, path, limit: int = 4000):
         if cid not in old:
             continue
         reference = old[cid]
-        s = slice(int(data["comp"]["ref_off"][k]), int(data["comp"]["ref_off"][k + 1]))
+        s = slice(int(data["comp"]["ref_off"][k]),
+                  int(data["comp"]["ref_off"][k + 1]))
         if len(reference["ref_pos"]) != s.stop - s.start:
             size_mismatch += 1
             continue
         compared += 1
-        a0, a1 = int(data["comp"]["atom_off"][k]), int(data["comp"]["atom_off"][k + 1])
+        a0, a1 = int(data["comp"]["atom_off"][k]), int(
+            data["comp"]["atom_off"][k + 1])
         ours = {key: np.asarray(value[s]).reshape(-1) for key, value in fields}
         # the old file stored the CCD stereo flag, which this file keeps on the atom scale (the hydrogens have none: ref is the heavy atoms)
-        ours["ref_chirality"] = np.asarray(data["atom"]["ster"][a0:a1])[np.asarray(data["atom"]["element"][a0:a1]) > 1]
+        ours["ref_chirality"] = np.asarray(data["atom"]["ster"][a0:a1])[
+            np.asarray(data["atom"]["element"][a0:a1]) > 1]
         for key, a in ours.items():
             b = np.asarray(reference[key]).reshape(-1)
             agree[key] += int((a == b).sum())
             total[key] += a.size
         mol = reference.get("ref_mol")
         if mol is not None and mol.GetNumAtoms() == s.stop - s.start:
-            exp_h = np.array([a.GetNumExplicitHs() for a in mol.GetAtoms()], dtype=np.int64)
+            exp_h = np.array([a.GetNumExplicitHs()
+                             for a in mol.GetAtoms()], dtype=np.int64)
             ours = np.asarray(r["nh"][s], dtype=np.int64)
-            agree["ref_hydrogens"] += int((ours == np.asarray(reference["ref_implicit_valence"]).reshape(-1) + exp_h).sum())
+            agree["ref_hydrogens"] += int((ours == np.asarray(
+                reference["ref_implicit_valence"]).reshape(-1) + exp_h).sum())
             total["ref_hydrogens"] += ours.size
         for size in range(3, 7):
             key = f"ref_in_ring_of_{size}"
-            a, b = (r["ring"][s] >> (size - 3)) & 1, np.asarray(reference[key]).reshape(-1)
+            a, b = (r["ring"][s] >> (size - 3)
+                    ) & 1, np.asarray(reference[key]).reshape(-1)
             agree[key] += int((a == b).sum())
             total[key] += a.size
         if compared >= limit:
             break
-    print(f"[compare] {compared} components with the same heavy atoms ({size_mismatch} with a different atom count)")
+    print(
+        f"[compare] {compared} components with the same heavy atoms ({size_mismatch} with a different atom count)")
     for key in [key for key, _ in fields] + ["ref_chirality", "ref_hydrogens"] + [f"ref_in_ring_of_{size}" for size in range(3, 7)]:
-        print(f"[compare] {key:22s} {agree[key] / max(1, total[key]):.4f} ({agree[key]}/{total[key]})")
+        print(
+            f"[compare] {key:22s} {agree[key] / max(1, total[key]):.4f} ({agree[key]}/{total[key]})")
     return {key: agree[key] / max(1, total[key]) for key in agree}
 
 

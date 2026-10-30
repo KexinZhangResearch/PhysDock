@@ -14,8 +14,10 @@ from Pomelo.data.constants.periodic_table import PeriodicTable
 from Pomelo.data.featurizer import ATOM_COLUMNS, N_BOND_FEAT, RWSE_STEPS, signed_volume_np
 from Pomelo.data_v2.ccd import B_AROMATIC, B_CONJUGATED, B_RING
 
-BOND_TYPE = {1: 0, 2: 1, 3: 2, 4: 3}                     # the CCD bond order -> the one-hot slot of BOND_TYPES (Chem.BondType.SINGLE .. AROMATIC)
-OTHER = 4                                                 # (the slot after the four types)
+# the CCD bond order -> the one-hot slot of BOND_TYPES (Chem.BondType.SINGLE .. AROMATIC)
+BOND_TYPE = {1: 0, 2: 1, 3: 2, 4: 3}
+# (the slot after the four types)
+OTHER = 4
 
 
 class ComponentGraph:
@@ -28,8 +30,10 @@ class ComponentGraph:
         local[present] = np.arange(n)
         self.atoms = present
         self.n = n
-        ref = np.array(conf.ref_feat[:, :3], dtype=np.float64)      # (the stored reference already carries the REF_SWAPS of Pomelo.data.featurizer: ARG NH1 / NH2)
-        self.has_ref = bool(n_full < 2 or np.abs(ref - ref.mean(0)).max() > 1e-6)
+        # (the stored reference already carries the REF_SWAPS of Pomelo.data.featurizer: ARG NH1 / NH2)
+        ref = np.array(conf.ref_feat[:, :3], dtype=np.float64)
+        self.has_ref = bool(n_full < 2 or np.abs(
+            ref - ref.mean(0)).max() > 1e-6)
         self.ref = ref[present]
 
         rg = conf.rigid_groups(mask) if n else None
@@ -41,40 +45,49 @@ class ComponentGraph:
                 if not (mask[i] and mask[j]):
                     continue
                 t = BOND_TYPE.get(int(order[k]), OTHER)
-                if int(flags[k]) & B_AROMATIC:                # (the CCD table may write a Kekulé order for an aromatic bond)
+                # (the CCD table may write a Kekulé order for an aromatic bond)
+                if int(flags[k]) & B_AROMATIC:
                     t = 3
                 f = np.zeros(N_BOND_FEAT, dtype=np.float32)
                 f[t] = 1
-                f[5:8] = (bool(int(flags[k]) & B_RING), bool(int(flags[k]) & B_CONJUGATED), frozenset((i, j)) in cut)
+                f[5:8] = (bool(int(flags[k]) & B_RING), bool(
+                    int(flags[k]) & B_CONJUGATED), frozenset((i, j)) in cut)
                 bonds.append((local[i], local[j]))
                 feat.append(f)
             g = rg.group[present]
             sets = [local[s] for s in rg.rigid_sets]
             n_cut = np.zeros(n, dtype=np.float32)
-            for i, j in rg.cut:                              # (both atoms present: the cut bonds of the mask)
+            # (both atoms present: the cut bonds of the mask)
+            for i, j in rg.cut:
                 n_cut[local[i]] += 1
                 n_cut[local[j]] += 1
-        else:                                                 # (no present atom: the empty graph)
+        # (no present atom: the empty graph)
+        else:
             bonds, feat = [], []
             g = np.zeros(n, dtype=np.int64)
             sets = [np.zeros(0, dtype=np.int64)]
             n_cut = np.zeros(n, dtype=np.float32)
         uniq = {}
-        self.group = np.array([uniq.setdefault(x, len(uniq)) for x in g.tolist()], dtype=np.int64)       # fragments in the order of their first atom
+        self.group = np.array([uniq.setdefault(x, len(uniq)) for x in g.tolist(
+        )], dtype=np.int64)       # fragments in the order of their first atom
         old = {v: k for k, v in uniq.items()}
         self.rigid_sets = [np.sort(sets[old[k]]) for k in range(len(uniq))]
         self.n_fragments = len(uniq)
         self.bonds = np.array(bonds, dtype=np.int64).reshape(-1, 2)
-        self.bond_feat = np.array(feat, dtype=np.float32).reshape(-1, N_BOND_FEAT)
+        self.bond_feat = np.array(
+            feat, dtype=np.float32).reshape(-1, N_BOND_FEAT)
         self.n_cut = n_cut
         nbrs = [[] for _ in range(n)]
         for i, j in self.bonds.tolist():
             nbrs[i].append(j)
             nbrs[j].append(i)
         self.nbrs = [sorted(x) for x in nbrs]
-        self.nbr3 = np.array([(x + [0, 0, 0])[:3] if len(x) >= 3 else [0, 0, 0] for x in self.nbrs], dtype=np.int64).reshape(-1, 3)
-        self.has3 = np.array([len(x) >= 3 for x in self.nbrs], dtype=np.float32)
-        self.v_ref = signed_volume_np(self.ref, self.nbr3, self.has3) * float(self.has_ref) if n else np.zeros(0)
+        self.nbr3 = np.array([(x + [0, 0, 0])[:3] if len(x) >= 3 else [0, 0, 0]
+                             for x in self.nbrs], dtype=np.int64).reshape(-1, 3)
+        self.has3 = np.array(
+            [len(x) >= 3 for x in self.nbrs], dtype=np.float32)
+        self.v_ref = signed_volume_np(
+            self.ref, self.nbr3, self.has3) * float(self.has_ref) if n else np.zeros(0)
         adj = np.zeros((n, n))
         for i, j in self.bonds.tolist():
             adj[i, j] = adj[j, i] = 1
@@ -84,7 +97,8 @@ class ComponentGraph:
             rw[:, k] = np.diagonal(walk)
             walk = walk @ p
         self.rwse = rw
-        self.atom_feat = np.asarray(conf.ref_feat, dtype=np.float32)[present][:, ATOM_COLUMNS]
+        self.atom_feat = np.asarray(conf.ref_feat, dtype=np.float32)[
+            present][:, ATOM_COLUMNS]
         self.ref_feat = np.asarray(conf.ref_feat, dtype=np.float32)[present]
         self.atom_names = [conf.atom_names[i] for i in present]
         self.elements = [PeriodicTable[conf.elements[i]] for i in present]

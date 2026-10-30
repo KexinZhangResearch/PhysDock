@@ -39,68 +39,108 @@ def structure(data) -> None:
     check(data.get("format") == "ccd_v2", "format is not ccd_v2")
     for key in ("type", "status", "flags", "charge", "mw", "n_atom_all", "n_atom", "n_group", "n_bond", "parent", "replaced_by",
                 "one_letter", "name", "formula", "smiles", "inchi_key"):
-        check(len(comp[key]) == n, f"comp.{key}: {len(comp[key])} rows for {n} components")
+        check(len(comp[key]) == n,
+              f"comp.{key}: {len(comp[key])} rows for {n} components")
     for key in ("flags", "n_stereo", "n_stereo_rd", "n_ez", "n_ez_rd", "n_arom_atom", "n_arom_bond"):
-        check(len(comp["check"][key]) == n, f"comp.check.{key}: {len(comp['check'][key])} rows for {n} components")
-    check(len(data["index"]) == n and all(data["index"][c] == k for k, c in enumerate(data["ids"])), "index is not the inverse of ids")
+        check(len(comp["check"][key]) == n,
+              f"comp.check.{key}: {len(comp['check'][key])} rows for {n} components")
+    check(len(data["index"]) == n and all(data["index"][c] == k for k,
+          c in enumerate(data["ids"])), "index is not the inverse of ids")
     check(data["counts"]["components"] == n, "counts.components")
     for key in ("atom", "ref", "bond", "frag"):
         off = comp[f"{key}_off"]
-        check(len(off) == n + 1, f"comp.{key}_off: {len(off)} rows for {n} components")
+        check(len(off) == n + 1,
+              f"comp.{key}_off: {len(off)} rows for {n} components")
         check(bool((np.diff(off) >= 0).all()), f"comp.{key}_off decreases")
-    check(int(comp["atom_off"][-1]) == len(atom["name"]) == data["counts"]["atoms"], "comp.atom_off vs atom table")
-    check(int(comp["ref_off"][-1]) == len(ref["pos"]) == data["counts"]["heavy"], "comp.ref_off vs ref table")
-    check(int(comp["bond_off"][-1]) == len(bond["i"]) == data["counts"]["bonds"], "comp.bond_off vs bond table")
-    check(int(comp["frag_off"][-1]) == len(data["frag"]["offset"]) == data["counts"]["fragments"], "comp.frag_off vs frag table")
-    check(len(data["rs"]["atom"]) == data["counts"]["entries"], "counts.entries vs rs table")
-    check(bool((np.diff(comp["atom_off"]) == comp["n_atom_all"]).all()), "comp.n_atom_all vs atom_off")
-    check(bool((np.diff(comp["ref_off"]) == comp["n_atom"]).all()), "comp.n_atom vs ref_off")
-    check(bool((np.diff(comp["bond_off"]) == comp["n_bond"]).all()), "comp.n_bond vs bond_off")
-    check(bool((np.diff(comp["frag_off"]) == comp["n_group"]).all()), "comp.n_group vs frag_off")
+    check(int(comp["atom_off"][-1]) == len(atom["name"]) ==
+          data["counts"]["atoms"], "comp.atom_off vs atom table")
+    check(int(comp["ref_off"][-1]) == len(ref["pos"]) ==
+          data["counts"]["heavy"], "comp.ref_off vs ref table")
+    check(int(comp["bond_off"][-1]) == len(bond["i"]) ==
+          data["counts"]["bonds"], "comp.bond_off vs bond table")
+    check(int(comp["frag_off"][-1]) == len(data["frag"]["offset"])
+          == data["counts"]["fragments"], "comp.frag_off vs frag table")
+    check(len(data["rs"]["atom"]) == data["counts"]
+          ["entries"], "counts.entries vs rs table")
+    check(bool((np.diff(comp["atom_off"]) == comp["n_atom_all"]).all(
+    )), "comp.n_atom_all vs atom_off")
+    check(bool((np.diff(comp["ref_off"]) ==
+          comp["n_atom"]).all()), "comp.n_atom vs ref_off")
+    check(bool((np.diff(comp["bond_off"]) ==
+          comp["n_bond"]).all()), "comp.n_bond vs bond_off")
+    check(bool((np.diff(comp["frag_off"]) ==
+          comp["n_group"]).all()), "comp.n_group vs frag_off")
     frag, rs = data["frag"], data["rs"]
-    check(bool((np.diff(frag["entry_off"]) == frag["n_entry"][:-1]).all()) if len(frag["entry_off"]) else True, "frag.n_entry vs entry_off")
-    check(int(frag["entry_off"][-1]) + int(frag["n_entry"][-1]) == len(rs["atom"]) if len(frag["entry_off"]) else True, "frag.entry_off vs rs table")
-    check(int(frag["size"].max(initial=1)) <= 255 and int(frag["n_entry"].max(initial=1)) <= 255, "frag.size / n_entry above 255")
-    check(bool((frag["size"] <= frag["n_entry"]).all()), "frag.size above its rigid set")
+    check(bool((np.diff(frag["entry_off"]) == frag["n_entry"][:-1]).all())
+          if len(frag["entry_off"]) else True, "frag.n_entry vs entry_off")
+    check(int(frag["entry_off"][-1]) + int(frag["n_entry"][-1]) == len(rs["atom"])
+          if len(frag["entry_off"]) else True, "frag.entry_off vs rs table")
+    check(int(frag["size"].max(initial=1)) <= 255 and int(
+        frag["n_entry"].max(initial=1)) <= 255, "frag.size / n_entry above 255")
+    check(bool((frag["size"] <= frag["n_entry"]).all()),
+          "frag.size above its rigid set")
     check(bool((rs["member"] <= 1).all()), "rs.member is not a flag")
-    check(int(comp["n_group"].sum()) == data["counts"]["fragments"], "counts.fragments")
-    check(len(data["vocab"]["atom_name"]) == data["counts"]["atom_names"], "counts.atom_names")
-    check(len(data["vocab"]["type"]) == data["counts"]["types"], "counts.types")
-    n_name, n_type = len(data["vocab"]["atom_name"]), len(data["vocab"]["type"])
+    check(int(comp["n_group"].sum()) == data["counts"]
+          ["fragments"], "counts.fragments")
+    check(len(data["vocab"]["atom_name"]) == data["counts"]
+          ["atom_names"], "counts.atom_names")
+    check(len(data["vocab"]["type"]) ==
+          data["counts"]["types"], "counts.types")
+    n_name, n_type = len(data["vocab"]["atom_name"]
+                         ), len(data["vocab"]["type"])
     for key in ("name", "alt"):
-        check(int(atom[key].max(initial=0)) < n_name, f"atom.{key}: a name index over the vocabulary")
-    check(int(comp["type"].max(initial=0)) < n_type, "comp.type: a type index over the vocabulary")
+        check(int(atom[key].max(initial=0)) < n_name,
+              f"atom.{key}: a name index over the vocabulary")
+    check(int(comp["type"].max(initial=0)) < n_type,
+          "comp.type: a type index over the vocabulary")
     # 0 is the placeholder the CCD writes for a dummy atom (X / UNK / the XD1 of ASX): four entries of the whole file, never a real element of a ligand
-    check(int(atom["element"].min(initial=0)) >= 0 and int(atom["element"].max(initial=0)) <= 118, "atom.element out of 0 .. 118")
-    check(int(atom["ster"].max(initial=0)) < len(V2.CHIRALITY), "atom.ster out of the chirality vocabulary")
+    check(int(atom["element"].min(initial=0)) >= 0 and int(
+        atom["element"].max(initial=0)) <= 118, "atom.element out of 0 .. 118")
+    check(int(atom["ster"].max(initial=0)) < len(V2.CHIRALITY),
+          "atom.ster out of the chirality vocabulary")
     check(int(atom["flags"].max(initial=0)) < 16, "atom.flags: a bit above 15")
-    check(int(ref["element"].min(initial=0)) >= 0 and int(ref["element"].max(initial=0)) <= 118, "ref.element out of 0 .. 118")
+    check(int(ref["element"].min(initial=0)) >= 0 and int(
+        ref["element"].max(initial=0)) <= 118, "ref.element out of 0 .. 118")
     # the degree is stored as perceived (a metal centre reaches 10); the feature builds eye_9 and clips it to its last slot, so only a sanity range is checked here
-    check(int(ref["arom"].max(initial=0)) <= 1 and int(ref["degree"].max(initial=0)) <= V2.MAX_DEGREE, "ref.arom / ref.degree")
-    check(int(ref["hyb"].max(initial=0)) <= 9 and int(ref["nh"].max(initial=0)) <= V2.N_VALENCE - 1, "ref.hyb / ref.nh")
-    check(int(ref["ring"].max(initial=0)) < 1 << len(V2.RING_SIZES), "ref.ring: a bit above the ring sizes")
-    check(int(ref["cip"].max(initial=0)) < len(V2.CIP), "ref.cip out of the CIP vocabulary")
+    check(int(ref["arom"].max(initial=0)) <= 1 and int(
+        ref["degree"].max(initial=0)) <= V2.MAX_DEGREE, "ref.arom / ref.degree")
+    check(int(ref["hyb"].max(initial=0)) <= 9 and int(
+        ref["nh"].max(initial=0)) <= V2.N_VALENCE - 1, "ref.hyb / ref.nh")
+    check(int(ref["ring"].max(initial=0)) < 1 << len(
+        V2.RING_SIZES), "ref.ring: a bit above the ring sizes")
+    check(int(ref["cip"].max(initial=0)) < len(
+        V2.CIP), "ref.cip out of the CIP vocabulary")
     check(int(ref["flag"].max(initial=0)) < 8, "ref.flag: a bit above 7")
-    check(int(bond["order"].min(initial=1)) >= 1 and int(bond["order"].max(initial=1)) <= 4, "bond.order out of 1 .. 4")
-    check(int(bond["flags"].max(initial=0)) < 256, "bond.flags: a bit above 255")
+    check(int(bond["order"].min(initial=1)) >= 1 and int(
+        bond["order"].max(initial=1)) <= 4, "bond.order out of 1 .. 4")
+    check(int(bond["flags"].max(initial=0)) <
+          256, "bond.flags: a bit above 255")
     for i, k in enumerate(data["ids"]):
         s, e = int(comp["atom_off"][i]), int(comp["atom_off"][i + 1])
-        h = np.flatnonzero(atom["element"][s:e] != 1)   # (every atom but the hydrogens: a Z = 0 placeholder is one of these too)
-        check(len(h) == int(comp["n_atom"][i]), f"{k}: n_atom does not count the heavy atoms of the atom table")
-        check(bool((atom["element"][s:e][h] == ref["element"][comp["ref_off"][i]:comp["ref_off"][i + 1]]).all()), f"{k}: ref.element is not the heavy atoms of atom.element")
+        # (every atom but the hydrogens: a Z = 0 placeholder is one of these too)
+        h = np.flatnonzero(atom["element"][s:e] != 1)
+        check(len(h) == int(
+            comp["n_atom"][i]), f"{k}: n_atom does not count the heavy atoms of the atom table")
+        check(bool((atom["element"][s:e][h] == ref["element"][comp["ref_off"][i]:comp["ref_off"]
+              [i + 1]]).all()), f"{k}: ref.element is not the heavy atoms of atom.element")
         b0, b1 = int(comp["bond_off"][i]), int(comp["bond_off"][i + 1])
         if b1 > b0:
             check(int(bond["i"][b0:b1].max()) < int(comp["n_atom"][i]) and int(bond["j"][b0:b1].max()) < int(comp["n_atom"][i]),
                   f"{k}: a bond index over the heavy atoms")
         if int(comp["n_group"][i]):
-            check(int(ref["group"][comp["ref_off"][i]:comp["ref_off"][i + 1]].max()) < int(comp["n_group"][i]), f"{k}: a rigid group id over n_group")
+            check(int(ref["group"][comp["ref_off"][i]:comp["ref_off"][i + 1]].max())
+                  < int(comp["n_group"][i]), f"{k}: a rigid group id over n_group")
         g0, g1 = int(comp["frag_off"][i]), int(comp["frag_off"][i + 1])
         if g1 > g0:
-            e0, e1 = int(frag["entry_off"][g0]), int(frag["entry_off"][g1 - 1]) + int(frag["n_entry"][g1 - 1])
+            e0, e1 = int(frag["entry_off"][g0]), int(
+                frag["entry_off"][g1 - 1]) + int(frag["n_entry"][g1 - 1])
             n_atom = int(comp["n_atom"][i])
-            check(int(rs["atom"][e0:e1].max(initial=0)) < n_atom, f"{k}: a rigid-set atom index over the heavy atoms")
-            check(int(np.bincount(rs["member"][e0:e1].astype(np.int64)).sum()) == e1 - e0, f"{k}: rs.member is not a flag of every row")
-            check(int(rs["member"][e0:e1].sum()) == n_atom, f"{k}: the rigid sets do not cover every atom of the group scale exactly once")
+            check(int(rs["atom"][e0:e1].max(initial=0)) < n_atom,
+                  f"{k}: a rigid-set atom index over the heavy atoms")
+            check(int(np.bincount(rs["member"][e0:e1].astype(np.int64)).sum(
+            )) == e1 - e0, f"{k}: rs.member is not a flag of every row")
+            check(int(rs["member"][e0:e1].sum()) == n_atom,
+                  f"{k}: the rigid sets do not cover every atom of the group scale exactly once")
             # a residue with no coordinates at all (19 of the CCD) keeps NaN in both of these: the entries are not usable as a conformer target anyway
             check(bool(np.isfinite(rs["coor"][e0:e1]).all()) or not np.isfinite(ref["pos"][comp["ref_off"][i]:comp["ref_off"][i + 1]]).all(),
                   f"{k}: no rigid-set coordinate at all")
@@ -121,10 +161,12 @@ def features(data, limit: int, seed: int) -> dict:
 
     old_lib, new_lib = OldLibrary(), CCDLibrary(data)
     rng = np.random.default_rng(seed)
-    keys = ("ref", "rwse", "n_cut", "has_ref", "v_ref", "nbr3", "has3", "group", "n_fragments", "bonds", "bond_feat", "entries")
+    keys = ("ref", "rwse", "n_cut", "has_ref", "v_ref", "nbr3", "has3",
+            "group", "n_fragments", "bonds", "bond_feat", "entries")
     differ = collections.Counter()
     cases = collections.Counter()
-    expected = collections.Counter()       # the two blocks where this file deliberately differs from the old one, counted apart
+    # the two blocks where this file deliberately differs from the old one, counted apart
+    expected = collections.Counter()
     n_compared = 0
     for ccd in data["ids"][:limit]:
         if ccd not in old_lib:
@@ -161,7 +203,8 @@ def features(data, limit: int, seed: int) -> dict:
                 differ[k] += 1
             if bad:
                 cases[ccd] += 1
-    print(f"[features] {n_compared} components x masks, {sum(differ.values())} field(s) differ on {len(cases)} component(s)")
+    print(
+        f"[features] {n_compared} components x masks, {sum(differ.values())} field(s) differ on {len(cases)} component(s)")
     for k, v in differ.most_common():
         print(f"[features] {k:14s} {v}")
     for k, v in expected.most_common():
@@ -181,10 +224,14 @@ def _equal(a, b) -> bool:
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("-c", "--ccd", default=str(ROOT / "data/ccd_v2.pkl.gz"))
-    parser.add_argument("--old", default=None, help="an old ccd_id_meta_data.pkl.gz: also diff the reference features")
-    parser.add_argument("-n", "--limit", type=int, default=200, help="the components of the feature check (the first N ids)")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        "-c", "--ccd", default=str(ROOT / "data/ccd_v2.pkl.gz"))
+    parser.add_argument("--old", default=None,
+                        help="an old ccd_id_meta_data.pkl.gz: also diff the reference features")
+    parser.add_argument("-n", "--limit", type=int, default=200,
+                        help="the components of the feature check (the first N ids)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-features", action="store_true")
     args = parser.parse_args(argv)
